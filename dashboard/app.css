@@ -95,6 +95,7 @@ thead th { position: sticky; top: 0; background: var(--surface); z-index: 2; }
 .top10-list li.podium button { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); border-color: var(--accent); }
 .top10-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mix { display: grid; gap: var(--step-2); margin-top: var(--step-2); }
+.waterfall { display: grid; gap: var(--step-2); margin-top: var(--step-3); }
 .mix-row { display: grid; grid-template-columns: 180px 1fr 32px; align-items: center; gap: var(--step-3); font-size: 13px; }
 .mix-bar { width: 100%; }
 tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
