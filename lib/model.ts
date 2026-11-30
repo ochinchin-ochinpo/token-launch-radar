@@ -15,8 +15,10 @@
 //              below (a category group, not a name)
 //   base       = tvl_usd x category_multiple
 //   growth     = clamp(change_7d, -60, 60) per cent; a fall steeper than
-//              -30% takes an extra 0.90 decline penalty
-//   growthMult = 1 + (growth / 100) x 0.5
+//              -30% takes an extra 0.90 decline penalty; a triple-digit
+//              7d jump is discounted to a 1.15 multiplier, because in a
+//              sealed snapshot it is usually a listing artifact, not a trend
+//   growthMult = 1 + (growth / 100) x 0.5, capped at 1.15 on a spike
 //   maturity   = a curve on age_days: young protocols earn less, long-lived
 //              ones plateau near 1.0; unknown age counts as 365 days
 //   chains     = 1.08 for 3+ chains, 1.04 for 2, 1.00 for 1, 0.95 for none
@@ -268,7 +270,7 @@ export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: Mo
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+  const growthMult = rawGrowth > 100 ? 1.15 : 1 + (growthPct / 100) * model.growth_weight;
   const declineMult = rawGrowth < model.decline_threshold ? model.decline_penalty : 1.0;
   const maturityMult = maturityMultiplier(age, model);
   const chainMult = chainMultiplier(protocol.chains, model);

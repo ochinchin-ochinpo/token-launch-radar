@@ -31,7 +31,7 @@ body {
   text-wrap: pretty;
 }
 h1, h2, h3 { margin: 0; letter-spacing: -0.02em; text-wrap: balance; }
-h1 { font-size: 30px; line-height: 1.15; font-weight: 600; }
+h1 { font-size: 34px; line-height: 1.1; font-weight: 700; }
 h2 { font-size: 20px; line-height: 1.2; font-weight: 600; }
 h3 { font-size: 16px; line-height: 1.25; font-weight: 600; }
 p { margin: 0; }
@@ -83,7 +83,20 @@ th { color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap
 th button { display: inline-flex; align-items: center; gap: var(--step-1); border: 0; background: none; padding: 0; color: inherit; font: inherit; }
 th button:hover { color: var(--ink); }
 tbody tr { cursor: pointer; }
-tbody tr:hover { background: var(--surface); }
+tbody tr:hover { background: color-mix(in srgb, var(--accent) 5%, var(--surface)); }
+tbody tr.podium-row td:first-child { font-weight: 700; color: var(--accent); }
+thead th { position: sticky; top: 0; background: var(--surface); z-index: 2; }
+
+.top10 { margin: var(--step-4) 0; padding: var(--step-4) var(--step-5); }
+.top10 h2 { font-size: 16px; margin-bottom: var(--step-3); }
+.top10-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--step-2); }
+.top10-list li button { width: 100%; display: grid; gap: 2px; text-align: left; padding: var(--step-3); border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--canvas); }
+.top10-list li button:hover { border-color: var(--accent); }
+.top10-list li.podium button { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); border-color: var(--accent); }
+.top10-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mix { display: grid; gap: var(--step-2); margin-top: var(--step-2); }
+.mix-row { display: grid; grid-template-columns: 180px 1fr 32px; align-items: center; gap: var(--step-3); font-size: 13px; }
+.mix-bar { width: 100%; }
 tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
 .num { font-family: var(--font-num); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .name { display: grid; gap: 2px; }

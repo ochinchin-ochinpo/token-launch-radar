@@ -38,8 +38,9 @@
     return 1.0;
   }
   function impliedOf(row, model) {
-    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
-    var growthMult = 1 + (growth / 100) * model.growth_weight;
+    var raw = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
+    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, raw));
+    var growthMult = raw > 100 ? 1.15 : 1 + (growth / 100) * model.growth_weight;
     var decline = (row.change_7d !== null && row.change_7d !== undefined && row.change_7d < model.decline_threshold) ? model.decline_penalty : 1.0;
     var maturity = maturityOf(row.age_days, model);
     var chains = (row.chains || []).length >= 3 ? model.chain_bonus_3 : (row.chains || []).length === 2 ? model.chain_bonus_2 : (row.chains || []).length === 1 ? 1.0 : model.chain_penalty_0;
@@ -201,6 +202,36 @@
     );
   }
 
+  function topStrip() {
+    var top = DATA.rows.slice(0, 10);
+    return el('section', { class: 'panel top10', 'aria-label': 'Top 10 at a glance' },
+      el('h2', { text: 'Top 10 at a glance' }),
+      el('ol', { class: 'top10-list' }, top.map(function (r) {
+        return el('li', { class: r.rank <= 3 ? 'podium' : '' },
+          el('button', { type: 'button', onclick: function () { openDetail(r.slug); } },
+            el('span', { class: 'num', text: String(r.rank) }),
+            el('span', { class: 'top10-name', text: r.name }),
+            el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
+          )
+        );
+      }))
+    );
+  }
+
+  function mixBars() {
+    var counts = {};
+    DATA.rows.forEach(function (r) { var c = r.category || 'Other'; counts[c] = (counts[c] || 0) + 1; });
+    var top = Object.keys(counts).map(function (c) { return { c: c, n: counts[c] }; }).sort(function (a, b) { return b.n - a.n; }).slice(0, 6);
+    var max = top[0] ? top[0].n : 1;
+    return el('div', { class: 'mix' }, top.map(function (x) {
+      return el('div', { class: 'mix-row' },
+        el('span', { text: x.c }),
+        el('div', { class: 'bar mix-bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.round((x.n / max) * 100) + '%' })),
+        el('span', { class: 'num', text: String(x.n) })
+      );
+    }));
+  }
+
   function controls() {
     var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
     var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
@@ -247,6 +278,7 @@
       var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
       var tr = el('tr', {
         'data-selected': state.selected === r.slug ? 'true' : 'false',
+        'class': r.rank <= 3 ? 'podium-row' : null,
         tabindex: '0',
         onclick: function () { openDetail(r.slug); },
         onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
@@ -317,7 +349,9 @@
       el('div', { class: 'formula' },
         'implied = round( tvl_usd x category_multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x maturity(age) x chain_bonus x decline )'
       ),
-      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. The category multiple runs 0.16 for bridges to 0.38 for risk curators and capital allocators, with 0.25 as the default. Growth is capped at +60% so one spike cannot outrank the board, and a fall past -30% takes a 0.90 penalty. Maturity rises from 0.65 for protocols under 90 days to 1.00 after three years; an unlisted age uses ' + m.unknown_age_days + ' days. Chains add 1.04 for two and 1.08 for three or more. Age is the time since the protocol was first listed, the best record of how long it has run with no token. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' })
+      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. The category multiple runs 0.16 for bridges to 0.38 for risk curators and capital allocators, with 0.25 as the default. Growth is capped at +60% so one spike cannot outrank the board, a triple-digit seven-day jump is discounted to a 1.15 multiplier as a likely listing artifact, and a fall past -30% takes a 0.90 penalty. Maturity rises from 0.65 for protocols under 90 days to 1.00 after three years; an unlisted age uses ' + m.unknown_age_days + ' days. Chains add 1.04 for two and 1.08 for three or more. Age is the time since the protocol was first listed, the best record of how long it has run with no token. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' }),
+      el('h3', { text: 'What the board is made of' }),
+      mixBars()
     );
   }
 
@@ -375,6 +409,7 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    shell.appendChild(topStrip());
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') shell.appendChild(modelPanel());
