@@ -8,15 +8,19 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   MODEL,
+  boardIssue,
   buildBoard,
   buildFunnel,
   calibrate,
   calibrateMultiples,
   calibrationSample,
+  farmCost,
+  farmSteps,
   impliedValueWith,
   isPreToken,
   isRankable,
   parseSnapshot,
+  validateMultiples,
 } from '../lib/model.ts';
 
 const snapshot = parseSnapshot(readFileSync('../token-radar-01-kit/input/snapshot.json', 'utf8'));
@@ -24,13 +28,16 @@ const snapshot = parseSnapshot(readFileSync('../token-radar-01-kit/input/snapsho
 // The README formula, reimplemented independently in this test from the
 // spec, not by calling the model's own helpers: if the code drifts from
 // the documented formula, this test fails.
-function readmeImplied(p, table) {
+function ageOf(p) {
   const asOf = new Date(snapshot.as_of + 'T00:00:00Z');
   const listed = p.listed_at ? new Date(p.listed_at + 'T00:00:00Z') : null;
-  const age = listed === null ? null : Math.max(0, Math.floor((asOf - listed) / 86400000));
+  return listed === null ? null : Math.max(0, Math.floor((asOf - listed) / 86400000));
+}
+function readmeImplied(p, table) {
+  const age = ageOf(p);
   const raw = typeof p.change_7d === 'number' ? p.change_7d : 0;
-  const growth = Math.min(60, Math.max(-60, raw));
-  const growthMult = raw > 100 ? 1.15 : 1 + (growth / 100) * 0.5;
+  const growth = Math.min(30, Math.max(-60, raw));
+  const growthMult = 1 + (growth / 100) * 0.5;
   let decline = 1.0;
   if (growth < -30) decline = 1 - 0.1 * Math.min(1, (-growth - 30) / 30);
   let maturity;
@@ -44,23 +51,109 @@ function readmeImplied(p, table) {
   let mult = 0.25;
   let bestLen = -1;
   for (const g of groups) {
-    if ((p.category || '').toLowerCase().includes(g) && g.length > bestLen) {
+    const re = new RegExp(`\\b${g.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}s?\\b`);
+    if (re.test((p.category || '').toLowerCase()) && g.length > bestLen) {
       mult = table[g];
       bestLen = g.length;
     }
   }
   return Math.max(1, Math.round(p.tvl_usd * mult * growthMult * maturity * chains * decline));
 }
+function readmeOdds(p) {
+  const age = ageOf(p);
+  if (age === null) return 0.35;
+  const points = [[0, 0.25], [90, 0.55], [365, 0.65], [730, 0.45], [1095, 0.25]];
+  if (age <= points[0][0]) return points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    if (age <= points[i][0]) {
+      const [a0, o0] = points[i - 1];
+      const [a1, o1] = points[i];
+      return o0 + (o1 - o0) * ((age - a0) / (a1 - a0));
+    }
+  }
+  return points[points.length - 1][1];
+}
 
 test('every board row reproduces exactly from the README formula', () => {
-  const table = calibrateMultiples(calibrationSample(snapshot));
-  const board = buildBoard(snapshot, MODEL, table);
+  const cal = calibrate(snapshot);
+  const board = buildBoard(snapshot, MODEL, cal.multiples, cal.interval_50);
   for (const row of board) {
     const p = snapshot.protocols.find((x) => x.slug === row.slug);
-    assert.equal(row.implied_value_usd, readmeImplied(p, table), row.slug);
+    assert.equal(row.implied_value_usd, readmeImplied(p, cal.multiples), row.slug);
     // The model's own function agrees with the independent reimplementation.
-    assert.equal(row.implied_value_usd, impliedValueWith(p, snapshot.as_of, MODEL, table).implied, row.slug);
+    const v = impliedValueWith(p, snapshot.as_of, MODEL, cal.multiples, cal.interval_50);
+    assert.equal(row.implied_value_usd, v.implied, row.slug);
+    assert.ok(Math.abs(row.launch_odds_12m - readmeOdds(p)) < 1e-9, `${row.slug} odds ${row.launch_odds_12m} != ${readmeOdds(p)}`);
+    const [lo, hi] = row.age_imputed
+      ? [cal.interval_50[0] * 0.7, cal.interval_50[1] * 1.4]
+      : cal.interval_50;
+    assert.equal(row.implied_low_usd, Math.max(1, Math.round(row.implied_value_usd * lo)), row.slug);
+    assert.equal(row.implied_high_usd, Math.max(1, Math.round(row.implied_value_usd * hi)), row.slug);
   }
+});
+
+test('growth is monotone: a bigger 7d jump never scores lower', () => {
+  const base = { slug: 'x', name: 'X', category: 'Dexs', chains: ['Ethereum'], tvl_usd: 1e8, change_7d: 0, mcap_usd: null, listed_at: '2026-01-01', gecko_id: null, symbol: null };
+  const table = calibrateMultiples(calibrationSample(snapshot));
+  let prev = -Infinity;
+  for (const change of [30, 60, 99, 100, 100.01, 101, 200, 4448]) {
+    const v = impliedValueWith({ ...base, change_7d: change }, snapshot.as_of, MODEL, table).implied;
+    assert.ok(v >= prev, `change ${change}% scored ${v}, below ${prev}`);
+    prev = v;
+  }
+  // The cap is exactly 1.15 at +30% and a triple-digit spike gets the same.
+  const at30 = impliedValueWith({ ...base, change_7d: 30 }, snapshot.as_of, MODEL, table);
+  const at4448 = impliedValueWith({ ...base, change_7d: 4448 }, snapshot.as_of, MODEL, table);
+  assert.equal(at4448.growthMult, at30.growthMult);
+});
+
+test('launch odds are continuous: one day never halves the expected value', () => {
+  const base = { slug: 'x', name: 'X', category: 'Dexs', chains: ['Ethereum'], tvl_usd: 1e8, change_7d: 0, mcap_usd: null, listed_at: '2026-01-01', gecko_id: null, symbol: null };
+  const table = calibrateMultiples(calibrationSample(snapshot));
+  for (const day of [89, 364, 729, 1094]) {
+    const listed = new Date(new Date(snapshot.as_of + 'T00:00:00Z').getTime() - day * 86400000).toISOString().slice(0, 10);
+    const listedNext = new Date(new Date(snapshot.as_of + 'T00:00:00Z').getTime() - (day + 1) * 86400000).toISOString().slice(0, 10);
+    const a = impliedValueWith({ ...base, listed_at: listed }, snapshot.as_of, MODEL, table);
+    const b = impliedValueWith({ ...base, listed_at: listedNext }, snapshot.as_of, MODEL, table);
+    assert.ok(Math.abs(a.odds - b.odds) < 0.01, `odds jump ${a.odds} -> ${b.odds} at day ${day}`);
+  }
+});
+
+test('the 50% interval covers about half the out-of-sample live sample', () => {
+  const cal = calibrate(snapshot);
+  const cv = validateMultiples(calibrationSample(snapshot), snapshot.as_of, MODEL, (train) => calibrateMultiples(train));
+  const inside = cv.ratios.filter((r) => r >= cal.interval_50[0] && r <= cal.interval_50[1]).length;
+  const coverage = inside / cv.ratios.length;
+  assert.ok(coverage >= 0.45 && coverage <= 0.55, `interval coverage ${coverage}`);
+  assert.ok(cal.interval_50[0] < 1 && cal.interval_50[1] > 1, `interval ${cal.interval_50} does not straddle 1`);
+});
+
+test('the watchlist path cannot smuggle a non-rankable row onto the board', () => {
+  const bad = { slug: 'wrapped-btc', name: 'Wrapped BTC', category: 'CEX', chains: ['Ethereum'], tvl_usd: 1e9, change_7d: 0, mcap_usd: null, listed_at: '2026-01-01', gecko_id: null, symbol: null };
+  const snap = { ...snapshot, watchlist: [...snapshot.watchlist, 'wrapped-btc'], protocols: [...snapshot.protocols, bad] };
+  const board = buildBoard(snap);
+  assert.ok(!board.some((r) => r.slug === 'wrapped-btc'), 'a CEX watchlist slug reached the board');
+  assert.notEqual(boardIssue(board, snap), null, 'boardIssue should report the missing watchlist slug');
+  assert.equal(boardIssue(buildBoard(snapshot), snapshot), null);
+});
+
+test('a mainnet-only farm never recommends less than its own gas advice', () => {
+  const board = buildBoard(snapshot);
+  for (const row of board) {
+    if (row.chains.length === 1 && row.chains[0] === 'Ethereum') {
+      assert.ok(row.farm_cost.recommended_capital_usd >= 200, `${row.slug} recommends $${row.farm_cost.recommended_capital_usd} on mainnet-only`);
+      assert.equal(row.farm_cost.estimated_gas_usd, 12, `${row.slug} gas ${row.farm_cost.estimated_gas_usd}`);
+    }
+  }
+  // The effort is the steps' own times added up, including risk steps.
+  const p = snapshot.protocols.find((x) => x.slug === 'symbiotic');
+  const steps = farmSteps(p, 886);
+  const weeks = Math.max(1, Math.round(30 / 7));
+  const minutes = steps.reduce((sum, s) => {
+    const m = s.time.match(/^(\d+)\s+minutes/);
+    return sum + (m ? Number(m[1]) * (s.time.includes('a week') ? weeks : 1) : 0);
+  }, 0);
+  assert.equal(farmCost(p, 886, steps).effort_minutes, minutes);
 });
 
 test('the build is deterministic', () => {
@@ -98,12 +191,18 @@ test('the funnel conserves every protocol', () => {
   const funnel = buildFunnel(snapshot, board);
   assert.equal(funnel.total, snapshot.protocols.length);
   assert.equal(funnel.pre_token + funnel.with_token, funnel.total);
-  assert.equal(funnel.pre_token, funnel.board + funnel.pre_cex_excluded + funnel.pre_versioned_excluded + funnel.above_floor_outside_watchlist);
-  assert.equal(funnel.pre_rankable, funnel.board + funnel.above_floor_outside_watchlist);
+  assert.equal(funnel.pre_token, funnel.pre_rankable + funnel.pre_cex_excluded + funnel.pre_versioned_excluded);
+  assert.equal(funnel.pre_rankable, funnel.board + funnel.above_floor_outside_watchlist + funnel.below_floor_dropped_by_cap);
+  assert.equal(funnel.below_floor_rankable, funnel.early_below_floor + funnel.below_floor_dropped_by_cap);
   assert.equal(funnel.watchlist, snapshot.watchlist.length);
+  assert.equal(funnel.watchlist_skipped_not_rankable, 0);
   assert.equal(funnel.board, board.length);
   const pre = snapshot.protocols.filter(isPreToken);
   assert.equal(pre.filter(isRankable).length, funnel.pre_rankable);
+  assert.ok(board.every((r) => {
+    const p = snapshot.protocols.find((x) => x.slug === r.slug);
+    return p !== undefined && isRankable(p);
+  }), 'a board row is not rankable');
 });
 
 test('calibration is bounded and beats the prior on rank correlation', () => {
