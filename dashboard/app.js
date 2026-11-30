@@ -122,7 +122,7 @@
     var chain = chainOf(p);
     var capital = capitalFor(p);
     var hold = holdDaysFor(p.age_days);
-    return [
+    var steps = [
       { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
       { text: "Read " + p.name + "'s own docs page first and check its audit, its TVL and whether it runs a points program.", cost: 'nothing to read', time: '15 minutes' },
       { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
@@ -130,7 +130,13 @@
       { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
       { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes; never pay anyone to claim for you.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
       { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
-    ].map(stepText);
+    ];
+    if (p.change_7d !== null && p.change_7d !== undefined && p.change_7d < -20) {
+      steps.push({ text: 'TVL fell ' + Math.abs(p.change_7d).toFixed(1) + '% in seven days, so start with half the capital ($' + Math.round(capital / 2) + ') and watch one week before adding the rest.', cost: '$' + Math.round(capital / 2) + ' of capital to start', time: 'one week of watching' });
+    } else if (p.age_days !== null && p.age_days !== undefined && p.age_days < 90) {
+      steps.push({ text: 'This protocol is only ' + p.age_days + ' days old, so check its audit and its team before depositing the full $' + capital + ', and keep the first position small.', cost: 'start with $' + Math.round(capital / 2) + ' of the $' + capital, time: '30 minutes of checking' });
+    }
+    return steps.map(stepText);
   }
 
   function readHash() {
@@ -286,7 +292,7 @@
         el('td', { class: 'num', text: String(r.rank) }),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
-          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
+          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') + ' · ' + (r.tvl_usd >= DATA.floor_usd ? 'watchlist' : 'early') })
         )),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: growth }),
@@ -386,7 +392,8 @@
         el('div', null, el('span', { text: 'Decline multiplier' }), el('b', { class: 'num', text: String(row.decline_multiplier) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' }),
+      (row.change_7d === null || row.age_days === null) ? el('p', { class: 'sub warn', text: 'Data note: ' + (row.change_7d === null ? 'seven-day growth is unreported, so the model assumes 0%. ' : '') + (row.age_days === null ? 'the listing date is unreported, so the model assumes 365 days of age.' : '') }) : null
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),

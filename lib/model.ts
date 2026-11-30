@@ -418,9 +418,11 @@ function weeklyActionFor(p: SnapshotProtocol): string {
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time.
+ * A protocol's farm plan: seven steps, each an action with a cost and a time,
+ * plus one conditional step when the protocol's own record warns about it:
+ * a TVL fall steeper than 20% in seven days, or an age under 90 days.
  * The plan is derived from the protocol's own record (category, chains, TVL,
- * age), never from a hand-written list of names.
+ * age, growth), never from a hand-written list of names.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -428,7 +430,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
   const weekly = weeklyActionFor(p);
-  return [
+  const steps: FarmStep[] = [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
       cost: 'under $3 of gas for the first transaction',
@@ -465,6 +467,21 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes',
     },
   ];
+  // One conditional step, from the protocol's own record, not from its name.
+  if (p.change_7d !== null && p.change_7d < -20) {
+    steps.push({
+      text: `TVL fell ${Math.abs(p.change_7d).toFixed(1)}% in seven days, so start with half the capital ($${Math.round(capital / 2)}) and watch one week before adding the rest.`,
+      cost: `$${Math.round(capital / 2)} of capital to start`,
+      time: 'one week of watching',
+    });
+  } else if (age !== null && age < 90) {
+    steps.push({
+      text: `This protocol is only ${age} days old, so check its audit and its team before depositing the full $${capital}, and keep the first position small.`,
+      cost: `start with $${Math.round(capital / 2)} of the $${capital}`,
+      time: '30 minutes of checking',
+    });
+  }
+  return steps;
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
