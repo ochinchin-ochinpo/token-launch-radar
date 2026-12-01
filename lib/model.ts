@@ -1,4 +1,4 @@
-// Token Radar, model radar-6.
+// Token Radar, model radar-7.
 //
 // One snapshot of the protocol universe in, one ranked board out. The board
 // covers every slug in the snapshot's watchlist and adds the rankable
@@ -49,8 +49,9 @@
 //              support, so every row carries its range.
 //   launchOdds = the chance of a launch in the next 12 months from age
 //              alone, linearly interpolated between the MODEL points:
-//              0.20 at birth, 0.45 at 90 days, 0.65 at a year, 0.45 at
-//              two years, 0.25 at three years, 0.35 when age is unknown
+//              0.13 at birth, 0.15 at 90 days, 0.22 at six months, 0.30 at
+//              a year, 0.43 at 18 months, 0.42 at two years, 0.02 at three
+//              years and flat after, 0.23 when age is unknown
 //   expected   = implied x launchOdds, the ranking's second dimension:
 //              the board still ranks by implied value, the dashboard can
 //              also sort by expected value
@@ -154,15 +155,23 @@ export const CATEGORY_GROUPS: string[] = [
 
 export const MODEL: ModelConstants = {
   // Launch odds, linearly interpolated between these [age_days, odds]
-  // points, so a single day never halves the expected value.
+  // points, so a single day never halves the expected value. The points
+  // follow the snapshot's own empirical 12-month hazard (round 3): it
+  // rises with age to ~0.43 at 540-730 days, then collapses to ~0 after
+  // three years. The 0.02 tail is a floor inside the bootstrap 90%
+  // interval, not a point estimate. Unknown age is a TVL-mixture
+  // estimate (0.23), biased high: the unknown-age group is only 21%
+  // pre-token, so its protocols skew older than TVL suggests.
   launch_odds_points: [
-    [0, 0.2],
-    [90, 0.45],
-    [365, 0.65],
-    [730, 0.45],
-    [1095, 0.25],
+    [0, 0.13],
+    [90, 0.15],
+    [180, 0.22],
+    [365, 0.3],
+    [540, 0.43],
+    [730, 0.42],
+    [1095, 0.02],
   ],
-  launch_odds_unknown: 0.35,
+  launch_odds_unknown: 0.23,
   // How much wider the 50% interval gets when the age was imputed.
   interval_widen_low: 0.87,
   interval_widen_high: 1.33,
@@ -182,7 +191,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by implied value. */
 export const EARLY_ROWS = 260;
@@ -386,7 +395,7 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** The chance of a token launch in the next 12 months, from age alone, linearly interpolated between MODEL's points. Survival is not intent: odds rise from 0.20 at birth to 0.65 at one year, then fall to 0.25 by three years. */
+/** The chance of a token launch in the next 12 months, from age alone, linearly interpolated between MODEL's points. Despite the name this is a 12-month probability, not odds: it multiplies the implied value directly. The curve rises from 0.13 at birth to 0.43 at 18 months, then falls to 0.02 by three years and stays there; survival is not intent. */
 export function launchOdds(age: number | null, model: ModelConstants = MODEL): number {
   if (age === null) return model.launch_odds_unknown;
   const points = model.launch_odds_points;

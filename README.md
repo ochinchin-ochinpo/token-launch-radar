@@ -131,13 +131,24 @@ expected = max(1, round(implied x launch_odds_12m(age)))
   the score; age now moves only the launch odds and the interval width,
   not the implied value.
 - **Launch odds:** the chance of a launch in the next 12 months from age
-  alone, linearly interpolated between 0 days: 0.20, 90 days: 0.45, a
-  year: 0.65, two years: 0.45, three years: 0.25, and 0.35 when age is
-  unknown. Survival is not launch intent: odds rise from 0.20 at birth to
-  0.65 at one year, then fall to 0.25 by three years. Because the odds are interpolated, one day never
-  halves the expected value. The board still ranks by implied value;
-  expected value is the second dimension, and the dashboard can sort by
-  it — sorting by expected value may reorder rows, which is by design.
+  alone, linearly interpolated between 0 days: 0.13, 90 days: 0.15, six
+  months: 0.22, a year: 0.30, 18 months: 0.43, two years: 0.42, three
+  years: 0.02 and flat after, and 0.23 when age is unknown. The points
+  follow the snapshot's own empirical 12-month hazard (round 3): the
+  hazard rises with age to ~0.43 at 540–730 days, then collapses to ~0
+  after three years — the old curve peaked at one year (0.65) and was
+  ~2x too high at most ages. The 0.02 tail is a floor inside the
+  bootstrap 90% interval, not a point estimate, because the post-3y
+  hazard is not identified from this snapshot. Unknown age is a
+  TVL-mixture estimate (0.23); it is biased high, since the unknown-age
+  group is only 21% pre-token and skews older than TVL suggests. The
+  field is named launch_odds_12m for board compatibility, but the value
+  is a probability, not odds: expected value multiplies the implied
+  value by it directly. Survival is not launch intent. Because the odds
+  are interpolated, one day never halves the expected value. The board
+  still ranks by implied value; expected value is the second dimension,
+  and the dashboard can sort by it — sorting by expected value may
+  reorder rows, which is by design.
 - **Farm plans:** seven base steps per protocol, with cost and time,
   derived from the protocol's own category, chains, TVL and age — a
   curator's vault is farmed differently from a bridge or a lending

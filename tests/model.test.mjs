@@ -82,8 +82,8 @@ function ageOf(p) {
 }
 function readmeOdds(p) {
   const age = ageOf(p);
-  if (age === null) return 0.35;
-  const points = [[0, 0.2], [90, 0.45], [365, 0.65], [730, 0.45], [1095, 0.25]];
+  if (age === null) return 0.23;
+  const points = [[0, 0.13], [90, 0.15], [180, 0.22], [365, 0.3], [540, 0.43], [730, 0.42], [1095, 0.02]];
   let odds;
   if (age <= points[0][0]) odds = points[0][1];
   else {
