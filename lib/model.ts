@@ -1,4 +1,4 @@
-// Token Radar, model radar-3.
+// Token Radar, model radar-5.
 //
 // One snapshot of the protocol universe in, one ranked board out. The board
 // covers every slug in the snapshot's watchlist and adds the rankable
@@ -113,6 +113,8 @@ export interface ModelConstants {
   interval_widen_low: number;
   interval_widen_high: number;
   mainnet_min_capital: number;
+  // The multiple for a category that matches no group.
+  default_multiple: number;
 }
 
 /**
@@ -131,7 +133,7 @@ export const CATEGORY_MULTIPLES: Record<string, number> = {
   'leveraged farming': 0.28,
   dex: 0.22,
   perpetual: 0.22,
-  derivatives: 0.22,
+  derivative: 0.22,
   'liquid staking': 0.2,
   staking: 0.2,
   restaking: 0.2,
@@ -142,7 +144,6 @@ export const CATEGORY_MULTIPLES: Record<string, number> = {
   stablecoin: 0.28,
 };
 
-export const DEFAULT_MULTIPLE = 0.25;
 
 export const MODEL: ModelConstants = {
   growth_weight: 0.5,
@@ -165,8 +166,8 @@ export const MODEL: ModelConstants = {
   // Launch odds, linearly interpolated between these [age_days, odds]
   // points, so a single day never halves the expected value.
   launch_odds_points: [
-    [0, 0.25],
-    [90, 0.55],
+    [0, 0.2],
+    [90, 0.45],
     [365, 0.65],
     [730, 0.45],
     [1095, 0.25],
@@ -184,16 +185,18 @@ export const MODEL: ModelConstants = {
   calibration_min: 0.1,
   calibration_max: 0.45,
   // How much wider the 50% interval gets when the age was imputed.
-  interval_widen_low: 0.7,
-  interval_widen_high: 1.4,
+  interval_widen_low: 0.87,
+  interval_widen_high: 1.33,
   // A mainnet-only farm needs at least this much capital, or gas eats it.
   mainnet_min_capital: 200,
+  // The multiple for a category that matches no group.
+  default_multiple: 0.25,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
-/** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
+/** How many pre-token protocols below the watchlist floor the early radar carries, by implied value. */
 export const EARLY_ROWS = 260;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
@@ -210,6 +213,7 @@ export interface FarmStep {
 export interface FarmCost {
   recommended_capital_usd: number;
   estimated_gas_usd: number;
+  estimated_total_gas_usd: number;
   hold_days: number;
   effort_minutes: number;
 }
@@ -284,15 +288,24 @@ export interface Funnel {
   with_token: number;
   pre_cex_excluded: number;
   pre_versioned_excluded: number;
+  pre_nonpositive_tvl_excluded: number;
   pre_rankable: number;
   watchlist: number;
   watchlist_skipped_not_rankable: number;
+  watchlist_missing_from_snapshot: number;
   above_floor_outside_watchlist: number;
+  above_floor_by_category: Record<string, number>;
+  above_floor_top_slugs: string[];
   below_floor_rankable: number;
   below_floor_dropped_by_cap: number;
   early_below_floor: number;
   board: number;
   live_view: number;
+  live_non_cex: number;
+  live_missing_mcap: number;
+  live_mcap_zero_or_negative: number;
+  live_versioned_excluded: number;
+  live_calibration_sample: number;
 }
 
 /** The live-sample calibration behind the category multiples. */
@@ -317,6 +330,7 @@ export interface LiveRow {
   tvl_usd: number;
   mcap_usd: number | null;
   change_7d: number | null;
+  age_days: number | null;
 }
 
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
@@ -376,7 +390,7 @@ export function maturityMultiplier(age: number | null, model: ModelConstants): n
   return model.maturity_full;
 }
 
-/** The chance of a token launch in the next 12 months, from age alone, linearly interpolated between MODEL's points. Survival is not intent: odds peak at one to two years and fall after three. */
+/** The chance of a token launch in the next 12 months, from age alone, linearly interpolated between MODEL's points. Survival is not intent: odds rise from 0.20 at birth to 0.65 at one year, then fall to 0.25 by three years. */
 export function launchOdds(age: number | null, model: ModelConstants = MODEL): number {
   if (age === null) return model.launch_odds_unknown;
   const points = model.launch_odds_points;
@@ -425,7 +439,8 @@ export function categoryGroup(category: string | null): string | null {
   let best: string | null = null;
   let bestLen = -1;
   for (const key of Object.keys(CATEGORY_MULTIPLES)) {
-    const re = new RegExp(`\\b${escapeRegExp(key)}s?\\b`);
+    const plural = key === 'dex' ? '(?:es|s)?' : 's?';
+    const re = new RegExp(`\\b${escapeRegExp(key)}${plural}\\b`);
     if (re.test(c) && key.length > bestLen) {
       best = key;
       bestLen = key.length;
@@ -435,9 +450,9 @@ export function categoryGroup(category: string | null): string | null {
 }
 
 /** The category multiple for a protocol from a multiples table: longest matching group wins, else the default. */
-export function categoryMultipleFrom(category: string | null, table: Record<string, number>): number {
+export function categoryMultipleFrom(category: string | null, table: Record<string, number>, model: ModelConstants = MODEL): number {
   const group = categoryGroup(category);
-  return group === null ? DEFAULT_MULTIPLE : table[group] ?? DEFAULT_MULTIPLE;
+  return group === null ? model.default_multiple : table[group] ?? model.default_multiple;
 }
 
 /** The category multiple for a protocol: longest matching group wins, else the default. */
@@ -451,7 +466,7 @@ export function impliedValueWith(
   asOf: string,
   model: ModelConstants,
   table: Record<string, number>,
-  interval: [number, number] = [0.55, 1.8],
+  interval?: [number, number],
 ): {
   implied: number;
   low: number;
@@ -481,8 +496,8 @@ export function impliedValueWith(
   if (!Number.isFinite(baseMultiple) || baseMultiple <= 0) throw new Error(`impliedValueWith: ${protocol.slug} has no positive base multiple`);
   const base = tvl * baseMultiple;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult * declineMult));
-  const [low, high] = impliedInterval(implied, ageImputed, interval, model);
-  const odds = launchOdds(age, model);
+  const [low, high] = interval === undefined ? [implied, implied] : impliedInterval(implied, ageImputed, interval, model);
+  const odds = round4(launchOdds(age, model));
   const expected = Math.max(1, Math.round(implied * odds));
   return { implied, low, high, odds, expected, baseMultiple, growthPct, growthMult, maturityMult, chainMult, declineMult, age, ageImputed };
 }
@@ -550,7 +565,7 @@ function blendedMultiple(group: string, ratios: number[], globalMedian: number, 
   const shrunk =
     (n / (n + model.calibration_shrinkage)) * groupMedian + (model.calibration_shrinkage / (n + model.calibration_shrinkage)) * globalMedian;
   const clamped = Math.min(model.calibration_max, Math.max(model.calibration_min, shrunk));
-  const prior = CATEGORY_MULTIPLES[group] ?? DEFAULT_MULTIPLE;
+  const prior = CATEGORY_MULTIPLES[group] ?? model.default_multiple;
   return Math.round(((1 - model.calibration_blend) * prior + model.calibration_blend * clamped) * 1000) / 1000;
 }
 
@@ -647,10 +662,12 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
 
 /**
  * DefiLlama's version-marker rule: a name ending in a release is a pool of
- * another protocol. The marker may sit right after the name ("CommunityV3")
- * or after a space ("Uniswap V3"); a bare "1.5" suffix counts too.
+ * another protocol. The marker needs a space before it ("Uniswap V3") or a
+ * camelCase boundary ("CommunityV3"); a bare "1.5" suffix counts too, but a
+ * name that merely ends in a lowercase letter and a digit ("Rev2") is not
+ * a versioned pool.
  */
-const VERSIONED = /(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const VERSIONED = /(?:\s+(?:[Vv]\d+(?:\.\d+)?|\d+\.\d+)|(?<=[a-z])V\d+(?:\.\d+)?)$/;
 
 /** Whether a protocol records no token at all. */
 export function isPreToken(p: SnapshotProtocol): boolean {
@@ -659,7 +676,7 @@ export function isPreToken(p: SnapshotProtocol): boolean {
 
 /** Whether a protocol is one the board may rank: pre-token, not an exchange, not a versioned pool. */
 export function isRankable(p: SnapshotProtocol): boolean {
-  return isPreToken(p) && (p.category ?? '').toLowerCase() !== 'cex' && !VERSIONED.test(p.name);
+  return isPreToken(p) && (p.category ?? '').toLowerCase() !== 'cex' && !VERSIONED.test(p.name) && p.tvl_usd > 0;
 }
 
 /** The snapshot's protocol by slug. */
@@ -681,30 +698,54 @@ export function buildFunnel(snapshot: Snapshot, board: BoardRow[]): Funnel {
   const pre = snapshot.protocols.filter(isPreToken);
   const cex = pre.filter((p) => (p.category ?? '').toLowerCase() === 'cex').length;
   const versioned = pre.filter((p) => (p.category ?? '').toLowerCase() !== 'cex' && VERSIONED.test(p.name)).length;
+  const nonpositive = pre.filter((p) => (p.category ?? '').toLowerCase() !== 'cex' && !VERSIONED.test(p.name) && p.tvl_usd <= 0).length;
   const rankable = pre.filter(isRankable);
   const index = bySlug(snapshot.protocols);
   const skipped = snapshot.watchlist.filter((s) => {
     const p = index.get(s);
     return p !== undefined && !isRankable(p);
   }).length;
-  const aboveFloor = rankable.filter((p) => p.tvl_usd >= snapshot.floor_usd && !snapshot.watchlist.includes(p.slug)).length;
+  const missingWatchlist = snapshot.watchlist.filter((s) => !index.has(s)).length;
+  const aboveFloorList = rankable.filter((p) => p.tvl_usd >= snapshot.floor_usd && !snapshot.watchlist.includes(p.slug));
+  const aboveFloorByCategory: Record<string, number> = {};
+  for (const p of aboveFloorList) {
+    const c = p.category ?? 'Other';
+    aboveFloorByCategory[c] = (aboveFloorByCategory[c] ?? 0) + 1;
+  }
+  const aboveFloorTopSlugs = [...aboveFloorList].sort((a, b) => b.tvl_usd - a.tvl_usd).slice(0, 10).map((p) => p.slug);
   const belowFloor = rankable.filter((p) => p.tvl_usd < snapshot.floor_usd && !snapshot.watchlist.includes(p.slug)).length;
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  // The live side of the funnel: 402 non-exchange live protocols shrink to
+  // the 118 the calibration learns from.
+  const liveNonCex = snapshot.protocols.filter((p) => !isPreToken(p) && (p.category ?? '').toLowerCase() !== 'cex');
+  const liveMissingMcap = liveNonCex.filter((p) => p.mcap_usd === null).length;
+  const liveWithMcap = liveNonCex.filter((p) => p.mcap_usd !== null);
+  const liveMcapZero = liveWithMcap.filter((p) => p.mcap_usd! <= 0).length;
+  const liveVersioned = liveWithMcap.filter((p) => p.mcap_usd! > 0 && VERSIONED.test(p.name)).length;
   return {
     total: snapshot.protocols.length,
     pre_token: pre.length,
     with_token: snapshot.protocols.length - pre.length,
     pre_cex_excluded: cex,
     pre_versioned_excluded: versioned,
+    pre_nonpositive_tvl_excluded: nonpositive,
     pre_rankable: rankable.length,
     watchlist: snapshot.watchlist.length,
     watchlist_skipped_not_rankable: skipped,
-    above_floor_outside_watchlist: aboveFloor,
+    watchlist_missing_from_snapshot: missingWatchlist,
+    above_floor_outside_watchlist: aboveFloorList.length,
+    above_floor_by_category: aboveFloorByCategory,
+    above_floor_top_slugs: aboveFloorTopSlugs,
     below_floor_rankable: belowFloor,
     below_floor_dropped_by_cap: belowFloor - early,
     early_below_floor: early,
     board: board.length,
-    live_view: Math.min(LIVE_ROWS, snapshot.protocols.filter((p) => !isPreToken(p) && (p.category ?? '').toLowerCase() !== 'cex').length),
+    live_view: Math.min(LIVE_ROWS, liveNonCex.length),
+    live_non_cex: liveNonCex.length,
+    live_missing_mcap: liveMissingMcap,
+    live_mcap_zero_or_negative: liveMcapZero,
+    live_versioned_excluded: liveVersioned,
+    live_calibration_sample: liveWithMcap.filter((p) => p.mcap_usd! > 0 && p.tvl_usd > 0 && !VERSIONED.test(p.name)).length,
   };
 }
 
@@ -715,7 +756,9 @@ export function buildBoard(
   interval?: [number, number],
 ): BoardRow[] {
   const multiples = table ?? calibrateMultiples(calibrationSample(snapshot));
-  const range: [number, number] = interval ?? [0.55, 1.8];
+  // No live sample, no calibrated interval: the range collapses to the point estimate.
+  const range: [number, number] =
+    interval ?? (calibrationSample(snapshot).length > 0 ? calibrate(snapshot, model).interval_50 : [1, 1]);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is checked exactly like the early rows: a watchlist slug
@@ -725,10 +768,14 @@ export function buildBoard(
     const p = index.get(slug);
     if (p !== undefined && isRankable(p)) chosen.set(slug, p);
   }
+  // Early rows are chosen by implied value, not raw TVL: a small protocol
+  // with a strong multiple outranks a bigger one with a weak multiple.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, EARLY_ROWS);
+    .map((p) => ({ p, implied: impliedValueWith(p, snapshot.as_of, model, multiples, range).implied }))
+    .sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0))
+    .slice(0, EARLY_ROWS)
+    .map((e) => e.p);
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
@@ -789,8 +836,8 @@ export function stepText(step: FarmStep): string {
 function chainOf(p: SnapshotProtocol): string {
   if (p.chains.length === 0) return 'its main chain';
   if (p.chains.length === 1) return p.chains[0]!;
-  if (p.chains.length === 2) return `${p.chains[0]} and ${p.chains[1]}`;
-  return `${p.chains[0]}, ${p.chains[1]} and ${p.chains[2]}`;
+  if (p.chains.length === 2) return `${p.chains[0]} or ${p.chains[1]}`;
+  return `${p.chains[0]}, ${p.chains[1]} or ${p.chains[2]}`;
 }
 
 /** Whether a protocol runs only on Ethereum mainnet, where every interaction costs real gas. */
@@ -817,10 +864,13 @@ function stepMinutes(step: FarmStep, weeks: number): number {
 export function farmCost(p: SnapshotProtocol, age: number | null, steps: FarmStep[] = []): FarmCost {
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const weeks = Math.max(1, Math.round(hold / 7));
+  const gas = gasEstimate(p);
+  const weeks = Math.max(1, Math.floor(hold / 7));
   return {
     recommended_capital_usd: capital,
-    estimated_gas_usd: gasEstimate(p),
+    estimated_gas_usd: gas,
+    // Two fixed transactions (first setup, deposit) plus one a week of the hold.
+    estimated_total_gas_usd: gas * (2 + weeks),
     hold_days: hold,
     effort_minutes: steps.reduce((sum, s) => sum + stepMinutes(s, weeks), 0),
   };
@@ -836,9 +886,9 @@ function capitalFor(p: SnapshotProtocol, model: ModelConstants = MODEL): number 
   return capital;
 }
 
-/** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
+/** How long to hold, from the protocol's age: younger protocols get a longer qualifying window, and an unknown age holds 45 days, like a protocol under a year, not the shortest window. */
 function holdDaysFor(age: number | null): number {
-  if (age === null) return 30;
+  if (age === null) return 45;
   if (age < 180) return 60;
   if (age < 365) return 45;
   return 30;
@@ -850,7 +900,8 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   const name = p.name;
   if (c.includes('curator') || c.includes('allocator')) return `Deposit $${capital} into a ${name} vault on ${chain}, read the curator's allocation first, and keep the vault shares.`;
   if (c.includes('rwa')) return `Mint $${capital} of the yield-bearing asset on ${chain} through ${name} and hold it; check whether it needs identity verification before you deposit.`;
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Supply $${capital} of USDC to ${name} on ${chain}, borrow a small amount against it once, and keep both positions open.`;
+  if (c.includes('collateral')) return `Deposit $${capital} of collateral into ${name} on ${chain} and keep the position open; check what the vault accepts before you deposit.`;
+  if (c.includes('lend') || c.includes('cdp')) return `Supply $${capital} of USDC to ${name} on ${chain}, borrow a small amount against it once, and keep both positions open.`;
   if (c.includes('dex')) return `Provide $${capital} of liquidity to ${name}'s main pool on ${chain}, in the pair it lists first, and keep the position open to earn fees.`;
   if (c.includes('yield') || c.includes('leveraged farm')) return `Deposit $${capital} into ${name}'s highest-TVL vault on ${chain} and let it auto-compound.`;
   if (c.includes('bridge') || c.includes('canonical bridge')) return `Bridge $${capital} of USDC to ${chain} through ${name}, then use the bridged funds once in the destination app.`;
@@ -868,12 +919,15 @@ function weeklyActionFor(p: SnapshotProtocol): string {
   const c = (p.category ?? '').toLowerCase();
   if (c.includes('curator') || c.includes('allocator')) return 'a vault deposit, a rebalance vote or a curator change';
   if (c.includes('rwa')) return 'a mint, a redemption or a yield claim';
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'a deposit, a borrow, a repayment or a vote';
+  if (c.includes('collateral')) return 'a collateral deposit, a vault adjustment or a vote';
+  if (c.includes('lend') || c.includes('cdp')) return 'a deposit, a borrow, a repayment or a vote';
   if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return 'a swap, a liquidity add or a fee claim';
   if (c.includes('bridge')) return 'a bridge or a swap on the destination chain';
   if (c.includes('staking') || c.includes('restak')) return 'a stake, a restake or a reward claim';
   if (c.includes('perpetual') || c.includes('derivative')) return 'a small trade or a funding payment';
   if (c.includes('prediction')) return 'a market position or a settlement';
+  if (c.includes('stable')) return 'a mint, a deposit or an interest claim';
+  if (c.includes('insurance')) return 'a cover purchase, a renewal or a claim';
   return 'a deposit, a borrow, a swap or a vote';
 }
 
@@ -883,7 +937,8 @@ function weeklyActionFor(p: SnapshotProtocol): string {
  * record warns about it: unknown age, a TVL fall steeper than 20% in seven
  * days, a TVL jump over 100%, an age under 90 days, or mainnet-only gas.
  * The five triggers are mutually exclusive except mainnet-only, so at most
- * three can fire at once. Every gas figure comes from gasEstimate, so the
+ * three can fire at once. The risk steps sit before the deposit step, so a
+ * warning is read before money moves. Every gas figure comes from gasEstimate, so the
  * steps, the structured cost and the dashboard agree on one number.
  * The plan is derived from the protocol's own record (category, chains, TVL,
  * age, growth), never from a hand-written list of names.
@@ -970,7 +1025,8 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, model: ModelC
       time: '5 minutes to check the gas price',
     });
   }
-  steps.push(...extra.slice(0, 3));
+  // Risk steps go before the deposit step (index 2), not after the plan.
+  steps.splice(2, 0, ...extra.slice(0, 3));
   return steps;
 }
 
@@ -988,6 +1044,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
       tvl_usd: p.tvl_usd,
       mcap_usd: p.mcap_usd,
       change_7d: p.change_7d,
+      age_days: ageDays(snapshot.as_of, p.listed_at),
     }));
 }
 
@@ -1064,8 +1121,8 @@ export function parseSnapshot(text: string): Snapshot {
   const protocols = o.protocols.map((v, i) => {
     if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new SnapshotError(`snapshot.json's protocol ${i} is not an object`);
     const p = v as Record<string, unknown>;
-    if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.tvl_usd !== 'number' || !Number.isFinite(p.tvl_usd) || p.tvl_usd <= 0) {
-      throw new SnapshotError(`snapshot.json's protocol ${i} lacks a slug, a name or a positive TVL`);
+    if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.tvl_usd !== 'number' || !Number.isFinite(p.tvl_usd) || p.tvl_usd < 0) {
+      throw new SnapshotError(`snapshot.json's protocol ${i} lacks a slug, a name or a non-negative TVL`);
     }
     return {
       slug: p.slug,
@@ -1093,7 +1150,12 @@ export function parseSnapshot(text: string): Snapshot {
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
   const index = bySlug(snapshot.protocols);
   const slugs = new Set(board.map((r) => r.slug));
-  const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
+  // Only a rankable watchlist slug can be missing: buildBoard skips a
+  // watchlist slug that has a token, is an exchange or is a versioned pool.
+  const missing = snapshot.watchlist.filter((s) => {
+    const p = index.get(s);
+    return p !== undefined && isRankable(p) && !slugs.has(s);
+  });
   if (missing.length > 0) return `the board misses ${missing.length} watchlist slug${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 5).join(', ')}`;
   for (const r of board) {
     const p = index.get(r.slug);
