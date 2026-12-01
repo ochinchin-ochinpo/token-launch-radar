@@ -11,16 +11,16 @@ shows a reader how to farm each one. Built for the
 ## What it does
 
 `main.ts` reads the sealed snapshot at `/input/snapshot.json`, scores every
-pre-token protocol with the radar-4 model, and writes:
+pre-token protocol with the radar-6 model, and writes:
 
 - `/output/board.json` — 225 ranked rows (40 watchlist + 185 early rows
   below the $50M floor), each with an implied value, a 50% range, a
   12-month launch odds, an expected value and a farm plan with structured
   costs
 - `/output/data.js` + `/output/dashboard/` — a static, no-network dashboard:
-  sortable board (by implied value or expected value), search, category and
+  sortable board (by implied value, expected value or effective multiple), search, category and
   chain filters, watchlist-only scope, filtered JSON export, a detail view
-  per protocol with a multiplier waterfall and farm plan, and a live-token
+  per protocol with an effective-multiple waterfall and farm plan, and a live-token
   view with the model's calibration panel
 - `/output/screenshots/` — board, detail and filtered views
 - `/output/dossier.json` — the judge's dossier, built from the dashboard
@@ -32,13 +32,14 @@ pre-token protocol with the radar-4 model, and writes:
 
 Tests: `node --test tests/model.test.mjs` (Node 22.18+ built-in, zero
 dependencies). They lock the formula below: every board row must reproduce
-exactly from the README formula, growth must be monotone (a bigger 7-day
-jump never scores lower), launch odds must be continuous, the 50% interval
-must cover about half the out-of-sample live sample, the watchlist path
+exactly from the README formula, implied value must rise with TVL while
+the multiple falls with size, launch odds must be continuous, the 50%
+interval must cover about half the leave-one-out live sample, the log fit
+must match the independent Python verification, the watchlist path
 must refuse non-rankable slugs, the build must be deterministic, ranks
 must be sequential, and the funnel must conserve every protocol.
 
-## The model (radar-5)
+## The model (radar-6)
 
 Implied value estimates the circulating market cap a token would carry at
 launch. It follows only from the snapshot's own figures, never from a
@@ -47,56 +48,88 @@ hand-written list of names. Every constant lives in `MODEL`
 check the arithmetic row by row.
 
 ```
-implied = max(1, round(tvl_usd x category_multiple x growth_mult
-  x maturity(age) x chain_bonus x decline))
-growth_mult = 1 + clamp(change_7d, -60, 30) / 100 x 0.5
-decline = 1.00 at -30%, ramping linearly to 0.90 at -60%
+implied = max(1, round(exp(alpha + beta x ln(tvl_usd) + gamma_group)))
+alpha = 8.415, beta = 0.447
+effective_multiple = implied / tvl_usd
+reference_multiple_100m = exp(alpha + (beta - 1) x ln(100,000,000) + gamma_group)
+size_adjustment = (tvl_usd / 100,000,000)^(beta - 1)
 expected = max(1, round(implied x launch_odds_12m(age)))
-50% range = [max(1, round(implied x 0.228)), max(1, round(implied x 4.668))],
+50% range = [max(1, round(implied x 0.222)), max(1, round(implied x 3.129))],
   widened x0.87 / x1.33 when the age was imputed
 ```
 
-- **Category multiple, calibrated:** the table below is the judgment prior
-  blended 70/30 with the live-sample calibration: per-group median
-  market-cap/TVL over 118 live-token protocols in this snapshot, shrunk
-  toward the global median 0.241 with weight 5/(n+5), clamped to
-  [0.10, 0.45]. Six groups hit the 0.45 clamp before blending (risk
-  curator, collateral, derivative, bridge, canonical bridge, prediction). Groups with no
-  live sample keep the prior. Calibrated: risk curator 0.401, capital
-  allocator 0.319, RWA 0.331, lending 0.272, CDP 0.288, collateral 0.359,
-  yield 0.272, leveraged farming 0.265, DEX 0.247, perpetual 0.22 (prior,
-  no sample), derivative 0.289, liquid staking 0.174, staking 0.192,
-  restaking 0.184, bridge 0.247, canonical bridge 0.247 (same as bridge),
-  insurance 0.26 (prior, no sample), prediction 0.303, stablecoin 0.258,
-  default 0.25. The judgment prior, for independent re-derivation: risk
-  curator 0.38, capital allocator 0.38, RWA 0.36, lending 0.32, CDP 0.32,
-  collateral 0.32, yield 0.30, leveraged farming 0.28, DEX 0.22,
-  perpetual 0.22, derivative 0.22, liquid staking 0.20, staking 0.20,
-  restaking 0.20, bridge 0.16, canonical bridge 0.16, insurance 0.26,
-  prediction 0.24, stablecoin 0.28, default 0.25. A category maps to a
-  group by whole-phrase match (plural allowed), never by bare substring.
-- **Out-of-sample validation:** 5-fold, folds by slug order, multiples
-  refitted on four folds only. Median absolute percentage error 0.900
-  and Spearman rank correlation 0.406 (judgment prior alone: 0.903 /
-  0.377). The calibration improves the ranking only slightly over the
-  prior. The error is large in absolute terms: this model ranks
-  candidates, it does not forecast prices — that is why every row carries
-  a range instead of a single pretending number.
-- **50% range:** the interquartile range of the out-of-sample
-  actual/predicted market-cap ratios, [x0.228, x4.668], so half the live
-  sample lands inside it. It is wide because live market-cap/TVL ratios
-  spread over orders of magnitude. When the age was imputed the range is
-  widened x0.87 / x1.33.
-- **Growth:** capped at +30%, so the highest growth multiplier is 1.15
-  and a triple-digit spike gets that same 1.15, never less. The snapshot
-  holds a 4448% seven-day spike, which must not outrank the board — but
-  the discount is monotone: growth is clamped, not cut, so growing more
-  never values less. An unreported `change_7d` is treated as 0.
-- **Decline:** linear, not a cliff — no penalty at -30%, growing linearly
-  to 0.90 at -60%.
-- **Maturity:** 0.65 for protocols under 90 days, rising linearly to 0.90
-  by a year and 1.00 after three years; an unknown age is discounted to
-  0.75 and flagged `age_imputed`, never rewarded with a year's maturity.
+- **The fit:** a log-space power law, `ln(mcap) = alpha + beta x ln(tvl) +
+  gamma_group`, fitted by L1 (least absolute deviations, by iteratively
+  reweighted least squares, 25 rounds) on 118 live-token protocols in
+  this snapshot, with an L2 penalty of 4 on the group intercepts only —
+  the intercept and the slope are unpenalised, so the intercept absorbs
+  the protocol-weighted mean and the fit stays centred (sample median log
+  residual +0.019, median actual/predicted 1.027). The fitted intercepts,
+  with live-protocol counts: canonical bridge +0.500 (n=8), bridge +0.296
+  (n=10), other +0.250 (n=9), ungrouped +0.195 (n=26), RWA +0.174 (n=9),
+  DEX +0.021 (n=11), yield −0.403 (n=13), lending −0.488 (n=17),
+  staking-family −0.544 (n=15). No intercept hits the ±1.2 guardrail.
+  A category maps to a group by whole-phrase match (plural allowed),
+  never by bare substring.
+- **Domain pooling:** staking, liquid staking and restaking merge into one
+  staking family, CDP merges into lending, groups with fewer than 5 live
+  protocols in the training fold pool into "other", and the 26 protocols
+  matching no group get their own "ungrouped" bucket — never a flat
+  default. The rule runs inside each training fold, so a test protocol's
+  group never leaks into its own assignment. Pooling by raw category
+  instead (a hard n<5 merge into one bucket) tested significantly worse
+  in paired validation (+0.033 log-MAE, z=+2.61); splitting Basis Trading
+  out of the ungrouped bucket tested no better (+0.005, z=+0.52).
+- **Out-of-sample validation:** repeated stratified 5-fold
+  cross-validation over 50 fixed seeds (metrics pooled over folds within
+  a seed, then averaged; Spearman is the mean per-fold value, not the
+  pooled out-of-fold value), plus leave-one-out as the deterministic
+  check. The main metric is the median multiplicative error,
+  exp(median|ln(actual/predicted)|); MdAPE is kept only as a legacy
+  number, because it is asymmetric (a 10x underestimate scores 0.90, a
+  10x overestimate scores 9.00).
+
+  | Model | MdAPE | Spearman | Factor error | log-MAE | Q50 |
+  |---|---|---|---|---|---|
+  | radar-6, repeated CV (50 seeds) | 0.837 | 0.458 ± 0.035 | 3.531 | 1.506 | 1.019 |
+  | radar-6, leave-one-out | 0.817 | 0.448 | 3.423 | 1.497 | 1.027 |
+  | D0 baseline, repeated CV (no groups) | 0.851 | 0.349 | 3.373 | 1.561 | 1.141 |
+  | radar-5 (old model), repeated CV | 0.893 | 0.404 | 4.602 | 1.741 | 1.036 |
+
+  The radar-5 row is the independent Python replication of the same 50
+  repeated splits (its Spearman is pooled per seed, where radar-6 and D0
+  report the mean per-fold value); the other rows are the shipped
+  TypeScript numbers. The group intercepts earn their keep on log error
+  (paired delta vs D0 −0.048 log units) and ranking, though the gain is
+  small at n=118; D0 wins the factor error alone, because the median
+  absolute log error is the noisier of the two. The error is large in absolute terms: this
+  model ranks candidates, it does not forecast prices — that is why every
+  row carries a range instead of a single pretending number.
+- **50% range:** the interquartile range of the leave-one-out
+  actual/predicted market-cap ratios, [x0.222, x3.129], so half the live
+  sample lands inside it. It is 14.1x wide, down from 20.8x in radar-5
+  (comparing leave-one-out intervals).
+  It is wide because live market-cap/TVL ratios spread over orders of
+  magnitude: over three orders of magnitude of TVL the multiple falls
+  about 9.7x, so a flat multiple would miss by about 3.1x at each end.
+  When the age was imputed the range is widened x0.87 / x1.33.
+- **Effective multiple:** the multiple at the protocol's own TVL, split
+  at a $100M anchor: effective = reference x (TVL/$100M)^(beta−1). At
+  beta 0.447, every 10x of TVL multiplies the multiple by 0.28x, so a
+  $1B protocol is priced at roughly a quarter of the multiple a $100M
+  protocol in the same group gets. The board table carries the column and
+  sorts by it.
+- **Deleted multipliers:** radar-5 scored with four hand-built
+  multipliers — growth (capped at +30%), maturity (age curve), chain
+  diversity and a decline ramp. Each was tested as a fitted covariate
+  inside the log model on paired repeated cross-validation, and each made
+  out-of-sample log error worse or flat: growth +0.033 (z=+1.91),
+  maturity +0.016 (z=+4.43), chain −0.006 (z=−0.44), decline +0.062
+  (z=+1.26), all four together +0.016 (z=+1.29). They were deleted
+  rather than kept as decoration. Seven-day growth is still shown in the
+  dashboard and still triggers farm risk steps, but it no longer moves
+  the score; age now moves only the launch odds and the interval width,
+  not the implied value.
 - **Launch odds:** the chance of a launch in the next 12 months from age
   alone, linearly interpolated between 0 days: 0.20, 90 days: 0.45, a
   year: 0.65, two years: 0.45, three years: 0.25, and 0.35 when age is
@@ -105,8 +138,6 @@ expected = max(1, round(implied x launch_odds_12m(age)))
   halves the expected value. The board still ranks by implied value;
   expected value is the second dimension, and the dashboard can sort by
   it — sorting by expected value may reorder rows, which is by design.
-- **Chains:** 1.04 for two chains, 1.08 for three or more, 1.00 for one,
-  0.95 for none.
 - **Farm plans:** seven base steps per protocol, with cost and time,
   derived from the protocol's own category, chains, TVL and age — a
   curator's vault is farmed differently from a bridge or a lending
@@ -167,7 +198,7 @@ the top 24 of 402 non-exchange protocols that already trade.
 ## Known limitations
 
 No on-chain activity, revenue or team data is in the snapshot, so the
-model cannot see usage or intent, only TVL, growth, age and chains.
+model cannot see usage or intent, only TVL, group and age.
 Launch odds come from age alone. Farm plans are generic by category, not
 audited per protocol.
 

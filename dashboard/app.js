@@ -28,36 +28,45 @@
   }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // numbers board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  // radar-5: calibrated category multiple on TVL, growth capped at +30% (a triple-digit spike gets
-  // the same 1.15 as +30%, never less), a linear decline ramp past -30%, a maturity curve on age with
-  // unknown age discounted to 0.75, and a chain-diversity multiplier. The scoring constants come
-  // from DATA.model; the farm thresholds (capital tiers, gas, hold days, risk triggers) are still
-  // duplicated between this file and lib/model.ts, so they must be changed in both.
+  // radar-6: a log-space power law, ln(mcap) = alpha + beta x ln(tvl) + gamma_group, fitted by L1
+  // (least absolute deviations) on the live-token protocols, with an L2 penalty of log_lambda on the
+  // group intercepts only. The four hand-built multipliers are gone: paired repeated cross-validation
+  // showed growth, maturity, chain and decline add nothing out of sample. The scoring constants come
+  // from DATA.model and DATA.calibration; the farm thresholds (capital tiers, gas, hold days, risk
+  // triggers) are still duplicated between this file and lib/model.ts, so they must be changed in both.
+  // CATEGORY_GROUPS mirrors lib/model.ts: the raw group a category maps to.
+  var CATEGORY_GROUPS = ['risk curator', 'onchain capital allocator', 'rwa', 'lending', 'cdp', 'collateral', 'yield', 'leveraged farming', 'dex', 'perpetual', 'derivative', 'liquid staking', 'staking', 'restaking', 'bridge', 'canonical bridge', 'insurance', 'prediction', 'stablecoin'];
   function escapeRegExp(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
   function categoryGroup(category) {
     var c = (category || '').toLowerCase().trim();
     if (!c) return null;
     var best = null;
     var bestLen = -1;
-    Object.keys(DATA.calibration.multiples).forEach(function (key) {
+    CATEGORY_GROUPS.forEach(function (key) {
       var plural = key === 'dex' ? '(?:es|s)?' : 's?';
       var re = new RegExp('\\b' + escapeRegExp(key) + plural + '\\b');
       if (re.test(c) && key.length > bestLen) { best = key; bestLen = key.length; }
     });
     return best;
   }
-  function baseMultipleOf(row) {
-    var group = categoryGroup(row.category);
-    if (group === null) return DATA.model.default_multiple;
-    return DATA.calibration.multiples[group];
+  // The pooled group a raw group lands in, under the same rule the fit used: staking, liquid
+  // staking and restaking merge into one staking family, CDP merges into lending, groups with
+  // fewer than min_group_support live protocols pool into "other", and no group gets "ungrouped".
+  function pooledGroupOf(raw) {
+    var model = DATA.model;
+    var counts = (DATA.calibration && DATA.calibration.group_counts) || {};
+    if (raw === null) return '__ungrouped__';
+    if (raw === 'staking' || raw === 'liquid staking' || raw === 'restaking') return 'staking-family';
+    if (raw === 'cdp') return 'lending';
+    if ((counts[raw] || 0) < model.min_group_support) return '__other__';
+    return raw;
   }
-  function maturityOf(age, model) {
-    if (age === null || age === undefined || !isFinite(age)) return model.unknown_maturity;
-    var a = age;
-    if (a < model.maturity_young_days) return model.maturity_young;
-    if (a < model.maturity_mid_days) return model.maturity_young + (model.maturity_mid - model.maturity_young) * ((a - model.maturity_young_days) / (model.maturity_mid_days - model.maturity_young_days));
-    if (a < model.maturity_days) return model.maturity_mid + (model.maturity_full - model.maturity_mid) * ((a - model.maturity_mid_days) / (model.maturity_days - model.maturity_mid_days));
-    return model.maturity_full;
+  function gammaOf(row) {
+    var cal = DATA.calibration || {};
+    var gammas = {};
+    (cal.groups || []).forEach(function (g) { gammas[g.group] = g.gamma; });
+    var group = pooledGroupOf(categoryGroup(row.category));
+    return gammas[group] === undefined ? 0 : gammas[group];
   }
   function launchOddsOf(age, model) {
     if (age === null || age === undefined || !isFinite(age)) return model.launch_odds_unknown;
@@ -85,18 +94,29 @@
     var hi = ageImputed ? iv[1] * model.interval_widen_high : iv[1];
     return [Math.max(1, Math.round(implied * lo)), Math.max(1, Math.round(implied * hi))];
   }
+  // The log-model implied value: exp(alpha + beta x ln(tvl) + gamma_group), rounded, at least $1.
   function impliedOf(row, model) {
     if (!isFinite(row.tvl_usd) || row.tvl_usd <= 0) return NaN;
-    var raw = row.change_7d === null || row.change_7d === undefined || !isFinite(row.change_7d) ? 0 : row.change_7d;
-    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, raw));
-    var growthMult = 1 + (growth / 100) * model.growth_weight;
-    var decline = 1.0;
-    if (growth < model.decline_threshold) decline = 1 - (1 - model.decline_penalty) * Math.min(1, (-growth + model.decline_threshold) / model.decline_span);
-    var maturity = maturityOf(row.age_days, model);
-    var chains = (row.chains || []).length >= 3 ? model.chain_bonus_3 : (row.chains || []).length === 2 ? model.chain_bonus_2 : (row.chains || []).length === 1 ? model.chain_single : model.chain_penalty_0;
-    var base = baseMultipleOf(row);
-    if (!isFinite(base) || base <= 0) return NaN;
-    return Math.max(1, Math.round(row.tvl_usd * base * growthMult * maturity * chains * decline));
+    var cal = DATA.calibration || {};
+    if (cal.alpha === undefined || cal.beta === undefined) return NaN;
+    return Math.max(1, Math.round(Math.exp(cal.alpha + cal.beta * Math.log(row.tvl_usd) + gammaOf(row))));
+  }
+  // The multiple at the protocol's own TVL, and its $100M-anchored split:
+  // effective = reference x (tvl / anchor)^(beta - 1).
+  function referenceMultipleOf(row) {
+    var cal = DATA.calibration || {};
+    var model = DATA.model;
+    return Math.exp(cal.alpha + (cal.beta - 1) * Math.log(model.log_anchor_tvl) + gammaOf(row));
+  }
+  function sizeAdjustmentOf(row) {
+    var cal = DATA.calibration || {};
+    var model = DATA.model;
+    return Math.pow(row.tvl_usd / model.log_anchor_tvl, cal.beta - 1);
+  }
+  function effectiveMultipleOf(row) {
+    var iv = impliedOf(row, DATA.model);
+    if (!isFinite(iv) || !isFinite(row.tvl_usd) || row.tvl_usd <= 0) return NaN;
+    return iv / row.tvl_usd;
   }
 
   function el(tag, attrs) {
@@ -281,12 +301,13 @@
       else if (key === 'age') { av = a.age_days; bv = b.age_days; }
       else if (key === 'odds') { av = a.launch_odds_12m; bv = b.launch_odds_12m; }
       else if (key === 'ev') { av = a.expected_value_usd; bv = b.expected_value_usd; }
+      else if (key === 'multiple') { av = a.effective_multiple; bv = b.effective_multiple; }
+      else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       // Unknown values always sort last, whatever the direction.
       if ((key === 'growth' || key === 'age') && (av === null || bv === null)) {
         if (av === null && bv === null) return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
         return av === null ? 1 : -1;
       }
-      else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
@@ -316,8 +337,8 @@
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: DATA.live_size + ' shown of ' + DATA.live_total })),
-        el('div', { class: 'fact' }, el('span', { text: 'Out-of-sample median error' }), el('b', { text: cal.mdape === undefined ? 'n/a' : Math.round(cal.mdape * 100) + '%' })),
-        el('div', { class: 'fact' }, el('span', { text: 'Rank correlation (Spearman)' }), el('b', { text: cal.spearman === undefined ? 'n/a' : String(cal.spearman) }))
+        el('div', { class: 'fact' }, el('span', { text: 'Median multiplicative error' }), el('b', { text: cal.cv_factor_err === undefined ? 'n/a' : 'x' + cal.cv_factor_err + ' (repeated CV)' })),
+        el('div', { class: 'fact' }, el('span', { text: 'Rank correlation (Spearman)' }), el('b', { text: cal.cv_spearman === undefined ? 'n/a' : String(cal.cv_spearman) + ' ± ' + (cal.cv_spearman_sd === undefined ? 'n/a' : String(cal.cv_spearman_sd)) + ' (repeated CV)' }))
       )
     );
   }
@@ -440,6 +461,7 @@
           )
         )),
         el('td', { class: 'num', text: fmtUsd(r.expected_value_usd) }),
+        el('td', { class: 'num', text: (r.effective_multiple === undefined || !isFinite(r.effective_multiple)) ? 'n/a' : r.effective_multiple.toFixed(3) + 'x' }),
         el('td', { class: 'num', text: Math.round(r.launch_odds_12m * 100) + '%' })
       );
       tbody.appendChild(tr);
@@ -447,7 +469,7 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Rows rank by implied value; sorting by expected value may reorder them, because launch odds differ by age. Select a row for its model and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Rows rank by implied value; sorting by expected value may reorder them, because launch odds differ by age. Effective multiple is the implied value divided by TVL at the protocol\'s own size. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
@@ -456,6 +478,7 @@
             sortHeader('age', 'Age'),
             sortHeader('implied', 'Implied value'),
             sortHeader('ev', 'Expected value'),
+            sortHeader('multiple', 'Effective multiple'),
             sortHeader('odds', '12m odds')
           )),
           tbody
@@ -466,20 +489,21 @@
 
   function calibrationPanel() {
     var cal = DATA.calibration || {};
-    var mults = cal.multiples || {};
-    var rows = Object.keys(mults).map(function (k) { return { k: k, v: mults[k] }; }).sort(function (a, b) { return b.v - a.v; });
+    var groups = (cal.groups || []).slice().sort(function (a, b) { return b.gamma - a.gamma; });
     return el('section', { class: 'panel model' },
       el('h2', { text: 'Does the model hold up on tokens that already trade?' }),
       el('p', { class: 'sub', text: (cal.method || 'Calibrated on live-token protocols.') }),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Live protocols fitted' }), el('b', { text: String(cal.n_live || 0) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Global median mcap/TVL' }), el('b', { text: String(cal.global_median_mcap_tvl || 'n/a') })),
-        el('div', { class: 'fact' }, el('span', { text: 'Out-of-sample median error' }), el('b', { text: cal.mdape === undefined ? 'n/a' : Math.round(cal.mdape * 100) + '% (prior: ' + Math.round(cal.old_mdape * 100) + '%)' })),
-        el('div', { class: 'fact' }, el('span', { text: 'Rank correlation (Spearman)' }), el('b', { text: (cal.spearman === undefined ? 'n/a' : String(cal.spearman)) + ' (prior: ' + String(cal.old_spearman) + ')' })),
+        el('div', { class: 'fact' }, el('span', { text: 'Fitted power law' }), el('b', { text: (cal.alpha === undefined ? 'n/a' : 'ln(mcap) = ' + cal.alpha.toFixed(3) + ' + ' + cal.beta.toFixed(3) + ' x ln(tvl) + gamma') })),
+        el('div', { class: 'fact' }, el('span', { text: 'Leave-one-out median error' }), el('b', { text: cal.loocv_mdape === undefined ? 'n/a' : Math.round(cal.loocv_mdape * 100) + '%' })),
+        el('div', { class: 'fact' }, el('span', { text: 'Leave-one-out factor error' }), el('b', { text: cal.loocv_factor_err === undefined ? 'n/a' : 'x' + cal.loocv_factor_err })),
+        el('div', { class: 'fact' }, el('span', { text: 'Repeated CV Spearman' }), el('b', { text: (cal.cv_spearman === undefined ? 'n/a' : String(cal.cv_spearman) + ' ± ' + String(cal.cv_spearman_sd)) + ' (mean per-fold, 50 seeds)' })),
+        el('div', { class: 'fact' }, el('span', { text: 'D0 baseline (no groups)' }), el('b', { text: (cal.d0_factor_err === undefined ? 'n/a' : 'x' + cal.d0_factor_err + ' factor, ' + String(cal.d0_spearman) + ' Spearman') })),
         el('div', { class: 'fact' }, el('span', { text: '50% interval factors' }), el('b', { text: cal.interval_50 ? 'x' + cal.interval_50[0] + ' – x' + cal.interval_50[1] : 'n/a' }))
       ),
       scatterPlot(),
-      el('p', { class: 'sub', text: 'The error is large in absolute terms: this model ranks candidates, it does not forecast prices. The 50% interval is the interquartile range of the out-of-sample actual/predicted ratios, so half the live sample lands inside it. The calibration improves the ranking only slightly over the judgment prior. The calibrated multiples are: ' + rows.map(function (x) { return x.k + ' ' + x.v; }).join(', ') + '.' })
+      el('p', { class: 'sub', text: 'The error is large in absolute terms: this model ranks candidates, it does not forecast prices. The 50% interval is the interquartile range of the leave-one-out actual/predicted ratios, so half the live sample lands inside it. The median multiplicative error is exp(median|ln(actual/predicted)|); the no-group D0 baseline on the same repeated splits is x' + (cal.d0_factor_err === undefined ? 'n/a' : String(cal.d0_factor_err)) + ' with Spearman ' + (cal.d0_spearman === undefined ? 'n/a' : String(cal.d0_spearman)) + ', so the group intercepts earn their keep on log error even though the ranking gain is small. The fitted group intercepts are: ' + groups.map(function (x) { return x.group + ' ' + (x.gamma >= 0 ? '+' : '') + x.gamma.toFixed(3) + ' (n=' + x.n + ')'; }).join(', ') + '.' })
     );
   }
 
@@ -532,7 +556,7 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Token live: these protocols already trade, so their market cap is a fact, not a model. Model implied is what the same formula predicts from TVL alone; actual / predicted shows the miss per protocol. They are set aside from the pre-token ranking.' }),
+          el('caption', { class: 'sub', text: 'Token live: these protocols already trade, so their market cap is a fact, not a model. Model implied is what the same formula predicts from TVL and group alone; actual / predicted shows the miss per protocol. They are set aside from the pre-token ranking.' }),
           el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Status' }), el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: '7d' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Model implied' }), el('th', { scope: 'col', text: 'Actual / predicted' }), el('th', { scope: 'col', text: 'Token' }))),
           tbody
         )
@@ -548,20 +572,20 @@
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. Implied value estimates the circulating market cap a token would carry at launch.' }),
       el('div', { class: 'formula' },
-        'implied = max(1, round( tvl_usd x category_multiple x growth_mult x maturity(age) x chain_bonus x decline ))\n' +
-        'growth_mult = 1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + '  (capped at +30%, so the highest growth multiplier is 1.15)\n' +
-        'maturity(age) = ' + m.maturity_young + ' under ' + m.maturity_young_days + ' days, rising linearly to ' + m.maturity_mid + ' at ' + m.maturity_mid_days + ' days and ' + m.maturity_full + ' at ' + m.maturity_days + ' days; unknown age ' + m.unknown_maturity + '\n' +
+        'implied = max(1, round( exp(alpha + beta x ln(tvl_usd) + gamma_group) ))\n' +
+        'alpha = ' + (cal.alpha === undefined ? 'n/a' : cal.alpha.toFixed(3)) + ', beta = ' + (cal.beta === undefined ? 'n/a' : cal.beta.toFixed(3)) + '; gamma_group is the pooled group intercept (see the validation panel); no intercept hits the ±' + m.log_gamma_cap + ' guardrail\n' +
+        'effective_multiple = implied / tvl_usd\n' +
+        'reference_multiple_100m = exp(alpha + (beta - 1) x ln(100,000,000) + gamma_group)\n' +
+        'size_adjustment = (tvl_usd / 100,000,000)^(beta - 1); at beta ' + (cal.beta === undefined ? 'n/a' : cal.beta.toFixed(3)) + ', every 10x of TVL multiplies the multiple by ' + (cal.beta === undefined ? 'n/a' : Math.pow(10, cal.beta - 1).toFixed(2)) + 'x\n' +
         'launch_odds(age) = linear between ' + m.launch_odds_points.map(function (p) { return p[0] + 'd:' + p[1]; }).join(', ') + '; unknown age ' + m.launch_odds_unknown + '\n' +
-        'chain_bonus = ' + m.chain_bonus_3 + ' for 3+ chains, ' + m.chain_bonus_2 + ' for 2, ' + m.chain_single + ' for 1, ' + m.chain_penalty_0 + ' for none\n' +
-        'decline = 1.00 at ' + m.decline_threshold + '%, ramping linearly to ' + m.decline_penalty + ' at ' + (m.decline_threshold - m.decline_span) + '%\n' +
         '50% range = [max(1, round(implied x ' + (cal.interval_50 ? cal.interval_50[0] : 'n/a') + ')), max(1, round(implied x ' + (cal.interval_50 ? cal.interval_50[1] : 'n/a') + '))], widened x' + m.interval_widen_low + ' / x' + m.interval_widen_high + ' when the age was imputed\n' +
         'expected = max(1, round(implied x launch_odds_12m(age)))'
       ),
-      el('p', { class: 'sub', text: 'Category multiples are calibrated on ' + (cal.n_live || 0) + ' live-token protocols in this snapshot: per-group median market-cap/TVL, shrunk toward the global median ' + (cal.global_median_mcap_tvl || 'n/a') + ' and blended 70% judgment / 30% calibrated, clamped to [' + m.calibration_min + ', ' + m.calibration_max + ']; six groups hit the 0.45 clamp. Five-fold out-of-sample validation gives a median error of ' + (cal.mdape === undefined ? 'n/a' : Math.round(cal.mdape * 100) + '%') + ' and Spearman ' + (cal.spearman === undefined ? 'n/a' : String(cal.spearman)) + ' (judgment prior alone: ' + (cal.old_mdape === undefined ? 'n/a' : Math.round(cal.old_mdape * 100) + '%') + ' / ' + String(cal.old_spearman) + '). The calibration improves the ranking only slightly over the prior. Growth is capped at +30% so one spike cannot outrank the board, and a triple-digit jump gets the same 1.15 as +30%: growth is monotone, never a cliff. Maturity rises from 0.65 under 90 days to 1.00 after three years; an unknown age is discounted to 0.75 and flagged. Launch odds are interpolated linearly, so one day never halves the expected value; they rise from 0.20 at birth to 0.65 at one year, then fall to 0.25 by three years: survival is not launch intent. Chains add 1.04 for two and 1.08 for three or more. The 50% range is the interquartile range of the out-of-sample actual/predicted ratios. Farm plans are seven base steps plus up to three risk steps (unknown age, 7d fall over 20%, 7d jump over 100%, age under 90 days, mainnet-only gas), and the risk steps come before the deposit step; capital is $50/$100/$150/$250 by TVL, at least $200 for mainnet-only, hold 30/45/60 days by age (45 when the age is unknown), gas $12 mainnet-only, $1 all-Solana, $5 no chain, $3 otherwise, and each row also carries the total gas across the plan (two fixed transactions plus one a week of the hold), and the effort is the steps\' own times added up.' }),
+      el('p', { class: 'sub', text: 'Implied value comes from a log-space power law fitted by L1 on ' + (cal.n_live || 0) + ' live-token protocols: ln(mcap) = alpha + beta x ln(tvl) + gamma_group, with an L2 penalty of ' + m.log_lambda + ' on the group intercepts only (the intercept and slope are unpenalised, so the fit stays centred). Groups pool by domain: staking, liquid staking and restaking form one staking family, CDP joins lending, groups below ' + m.min_group_support + ' live protocols pool into "other", and the 26 protocols matching no group get their own "ungrouped" bucket — no flat default. The four hand-built multipliers are gone: on paired repeated cross-validation, adding growth, maturity, chain or decline as fitted covariates made log error worse (growth +0.033, maturity +0.016, chain -0.006, decline +0.062 log-MAE), so they were deleted rather than kept as decoration. Repeated stratified 5-fold validation over ' + m.cv_seeds + ' fixed seeds gives a median multiplicative error of x' + (cal.cv_factor_err === undefined ? 'n/a' : String(cal.cv_factor_err)) + ' and mean per-fold Spearman ' + (cal.cv_spearman === undefined ? 'n/a' : String(cal.cv_spearman)) + ' ± ' + (cal.cv_spearman_sd === undefined ? 'n/a' : String(cal.cv_spearman_sd)) + '; leave-one-out gives MdAPE ' + (cal.loocv_mdape === undefined ? 'n/a' : Math.round(cal.loocv_mdape * 100) + '%') + ', factor error x' + (cal.loocv_factor_err === undefined ? 'n/a' : String(cal.loocv_factor_err)) + ', Spearman ' + (cal.loocv_spearman === undefined ? 'n/a' : String(cal.loocv_spearman)) + ' and a 50% interval of x' + (cal.interval_50 ? cal.interval_50[0] + '–x' + cal.interval_50[1] : 'n/a') + ' (' + (cal.interval_50 ? (cal.interval_50[1] / cal.interval_50[0]).toFixed(1) + 'x wide' : 'n/a') + '). The no-group D0 baseline on the same splits is x' + (cal.d0_factor_err === undefined ? 'n/a' : String(cal.d0_factor_err)) + ' factor error with Spearman ' + (cal.d0_spearman === undefined ? 'n/a' : String(cal.d0_spearman)) + ': the groups earn their keep on log error and ranking, though the gain is small at n=118. The interval is wide because the relation is loose: over three orders of magnitude of TVL the multiple falls about 9.7x, so a flat multiple would miss by about 3.1x at each end. Launch odds are interpolated linearly, so one day never halves the expected value; they rise from 0.20 at birth to 0.65 at one year, then fall to 0.25 by three years: survival is not launch intent. The 50% range is the interquartile range of the leave-one-out actual/predicted ratios. Farm plans are seven base steps plus up to three risk steps (unknown age, 7d fall over 20%, 7d jump over 100%, age under 90 days, mainnet-only gas), and the risk steps come before the deposit step; capital is $50/$100/$150/$250 by TVL, at least $200 for mainnet-only, hold 30/45/60 days by age (45 when the age is unknown), gas $12 mainnet-only, $1 all-Solana, $5 no chain, $3 otherwise, and each row also carries the total gas across the plan (two fixed transactions plus one a week of the hold), and the effort is the steps\' own times added up.' }),
       el('h3', { text: 'Sample funnel' }),
       el('p', { class: 'sub', text: 'Snapshot ' + (f.total || 0) + ' protocols: ' + (f.pre_token || 0) + ' pre-token and ' + (f.with_token || 0) + ' with a token. Pre-token minus ' + (f.pre_cex_excluded || 0) + ' exchanges, ' + (f.pre_versioned_excluded || 0) + ' versioned pools and ' + (f.pre_nonpositive_tvl_excluded || 0) + ' with no positive TVL leaves ' + (f.pre_rankable || 0) + ' rankable. The board ranks ' + (f.board || 0) + ' of them: ' + (f.watchlist || 0) + ' watchlist (' + (f.watchlist_skipped_not_rankable || 0) + ' watchlist slugs skipped as not rankable, ' + (f.watchlist_missing_from_snapshot || 0) + ' missing from the snapshot) and ' + (f.early_below_floor || 0) + ' early below the floor, out of ' + (f.below_floor_rankable || 0) + ' rankable below the floor (' + (f.below_floor_dropped_by_cap || 0) + ' dropped by the early-rows cap, which now applies after scoring by implied value, not by raw TVL). ' + (f.above_floor_outside_watchlist || 0) + ' rankable protocols above the floor sit outside the watchlist scope, most of them wrapped, bridged or custodial representations of assets that already have a token; that scope choice is a known limitation, and a few arguable candidates sit in it. The biggest above-floor groups are ' + Object.keys(f.above_floor_by_category || {}).map(function (k) { return k + ' (' + f.above_floor_by_category[k] + ')'; }).sort(function (a, b) { return parseInt(b.match(/\((\d+)\)/)[1], 10) - parseInt(a.match(/\((\d+)\)/)[1], 10); }).slice(0, 3).join(', ') + '; the largest by TVL are ' + (f.above_floor_top_slugs || []).slice(0, 5).join(', ') + '. Of the ' + (f.live_non_cex || 0) + ' non-exchange live-token protocols, ' + (f.live_missing_mcap || 0) + ' report no market cap, ' + (f.live_mcap_zero_or_negative || 0) + ' report zero or a negative one, and ' + (f.live_versioned_excluded || 0) + ' is a versioned pool, leaving ' + (f.live_calibration_sample || 0) + ' for the calibration.' }),
       el('h3', { text: 'Known limitations' }),
-      el('p', { class: 'sub', text: 'No on-chain activity, revenue or team data is in the snapshot, so the model cannot see usage or intent, only TVL, growth, age and chains. The 50% intervals are wide for that reason. Launch odds come from age alone. Farm plans are generic by category, not audited per protocol.' }),
+      el('p', { class: 'sub', text: 'No on-chain activity, revenue or team data is in the snapshot, so the model cannot see usage or intent, only TVL, group and age. The 50% intervals are wide for that reason. Launch odds come from age alone. Farm plans are generic by category, not audited per protocol.' }),
       el('h3', { text: 'What the board is made of' }),
       mixBars()
     );
@@ -589,32 +613,27 @@
       el('h3', { text: 'Implied value' }),
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
-        el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
-        el('div', null, el('span', { text: 'Category multiple' }), el('b', { class: 'num', text: String(row.base_multiple) })),
-        el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
-        el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
-        el('div', null, el('span', { text: 'Chain multiplier' }), el('b', { class: 'num', text: String(row.chain_multiplier) })),
-        el('div', null, el('span', { text: 'Decline multiplier' }), el('b', { class: 'num', text: String(row.decline_multiplier) })),
+        el('div', null, el('span', { text: 'Pooled group' }), el('b', { class: 'num', text: row.group || 'n/a' })),
+        el('div', null, el('span', { text: 'Effective multiple' }), el('b', { class: 'num', text: (row.effective_multiple === undefined || !isFinite(row.effective_multiple)) ? 'n/a' : row.effective_multiple.toFixed(3) + 'x' })),
+        el('div', null, el('span', { text: 'Reference multiple at $100M TVL' }), el('b', { class: 'num', text: (row.reference_multiple_100m === undefined || !isFinite(row.reference_multiple_100m)) ? 'n/a' : row.reference_multiple_100m.toFixed(3) + 'x' })),
+        el('div', null, el('span', { text: 'Size adjustment' }), el('b', { class: 'num', text: (row.size_adjustment === undefined || !isFinite(row.size_adjustment)) ? 'n/a' : 'x' + row.size_adjustment.toFixed(3) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) })),
         el('div', null, el('span', { text: '50% range' }), el('b', { class: 'num', text: fmtUsd(row.implied_low_usd) + ' – ' + fmtUsd(row.implied_high_usd) })),
         el('div', null, el('span', { text: '12-month launch odds' }), el('b', { class: 'num', text: Math.round(row.launch_odds_12m * 100) + '%' })),
         el('div', null, el('span', { text: 'Expected value' }), el('b', { class: 'num', text: fmtUsd(row.expected_value_usd) }))
       ),
       (function () {
-        // A true multiplicative waterfall: each multiplier and the running dollar value.
+        // A true multiplicative waterfall: TVL x the $100M reference multiple x the size adjustment.
         var steps = [
           ['TVL', null, row.tvl_usd],
-          ['Category', row.base_multiple, row.tvl_usd * row.base_multiple],
-          ['Growth', row.growth_multiplier, row.tvl_usd * row.base_multiple * row.growth_multiplier],
-          ['Maturity', row.maturity_multiplier, row.tvl_usd * row.base_multiple * row.growth_multiplier * row.maturity_multiplier],
-          ['Chains', row.chain_multiplier, row.tvl_usd * row.base_multiple * row.growth_multiplier * row.maturity_multiplier * row.chain_multiplier],
-          ['Decline', row.decline_multiplier, row.implied_value_usd]
+          ['Reference multiple at $100M', row.reference_multiple_100m, row.tvl_usd * row.reference_multiple_100m],
+          ['Size adjustment', row.size_adjustment, row.implied_value_usd]
         ];
         var top = steps[0][2];
         return el('div', { class: 'waterfall' }, steps.map(function (x) {
           return el('div', { class: 'mix-row' },
-            el('span', { text: x[1] === null ? x[0] : x[0] + ' \u00d7' + x[1] }),
+            el('span', { text: x[1] === null ? x[0] : x[0] + ' \u00d7' + x[1].toFixed(3) }),
             el('div', { class: 'bar mix-bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((x[2] / top) * 100)) + '%' })),
             el('span', { class: 'num', text: fmtUsd(x[2]) })
           );
@@ -635,7 +654,7 @@
         checks.push(Math.max(1, Math.round(recomputed * oddsR)) === row.expected_value_usd ? 'expected value matches' : 'expected value differs from the board');
         return el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(recomputed) + ', and ' + checks.join(', ') + '. This is an estimate, not a price.' });
       })(),
-      (row.change_7d === null || row.age_days === null) ? el('p', { class: 'sub warn', text: 'Data note: ' + (row.change_7d === null ? 'seven-day growth is unreported, so the model assumes 0%. ' : '') + (row.age_days === null ? 'the listing date is unreported, so the model discounts maturity to 0.75 and widens the range.' : '') }) : null
+      (row.age_days === null) ? el('p', { class: 'sub warn', text: 'Data note: the listing date is unreported, so the 50% range is widened.' }) : null
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),

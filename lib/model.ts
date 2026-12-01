@@ -1,4 +1,4 @@
-// Token Radar, model radar-5.
+// Token Radar, model radar-6.
 //
 // One snapshot of the protocol universe in, one ranked board out. The board
 // covers every slug in the snapshot's watchlist and adds the rankable
@@ -12,50 +12,67 @@
 // outside the watchlist's scope.
 //
 // Implied value is an estimate of the circulating market cap a token would
-// carry at launch, calibrated on the snapshot's own live-token protocols
-// (their market cap over TVL), never on a hand-written list of names. The
-// same function scores every row:
+// carry at launch, fitted on the snapshot's own live-token protocols in
+// log space — a power law in TVL with one intercept per category group:
 //
-//   category = the protocol's category, mapped to a multiple by the table
-//              below (a category group, not a name); the table is the
-//              judgment prior blended 70/30 with the live-sample median
-//              for that group, shrunk toward the global median
-//   base       = tvl_usd x category_multiple
-//   growth     = clamp(change_7d, -60, 30) per cent, so the highest
-//              growth multiplier is 1.15 and a triple-digit spike gets
-//              that same 1.15: growth is monotone, never a cliff
-//   growthMult = 1 + (growth / 100) x 0.5
-//   decline    = a linear ramp, not a cliff: no penalty at -30%, growing
-//              linearly to 0.90 at -60%
-//   maturity   = a curve on age_days: 0.65 young, rising to 0.90 by a year
-//              and 1.00 after three years; unknown age is discounted to
-//              0.75 and flagged age_imputed, never rewarded with a year
-//   chains     = 1.08 for 3+ chains, 1.04 for 2, 1.00 for 1, 0.95 for none
-//   implied    = max(1, round(base x growthMult x maturity x chains
-//              x decline))
-//   interval   = the 50% range from the validation errors: the 25th and
-//              75th percentiles of actual/predicted market cap over the
-//              out-of-sample live protocols, widened when the age was
-//              imputed. One number pretends a precision the live sample
-//              does not support, so every row carries its range.
+//   ln(mcap) = alpha + beta x ln(tvl) + gamma_group
+//   implied  = max(1, round(exp(alpha + beta x ln(tvl) + gamma_group)))
+//
+// The fit is L1 (least absolute deviations, by iteratively reweighted
+// least squares): at n = 118 the live sample is heavy-tailed (fifteen
+// protocols sit beyond +/-3 log units from the two-parameter fit), and
+// L1 targets the conditional median instead of letting one 400x
+// outlier own the slope. The group intercepts carry an L2 penalty of
+// lambda = 4 and are capped at +/-1.2 as a guardrail that never binds.
+// There are no hand-coded multipliers and no judgment prior left in the
+// scoring: growth, maturity, chain count and decline were each tested as
+// fitted covariates and none improved out-of-sample log-error, so they
+// were dropped (see the verification report in round2/verify-report.md).
+// The same function scores every row:
+//
+//   category = the protocol's category, mapped to a pooled group (see
+//              pooledGroup): staking + liquid staking + restaking merge
+//              into a staking family, CDP merges into lending, groups
+//              with fewer than five live protocols in the training fold
+//              pool into "other", and protocols matching no group get
+//              their own fitted "ungrouped" bucket — never a flat default
+//   effective  = implied / tvl, the multiple at the protocol's own TVL
+//   reference  = exp(alpha + (beta - 1) x ln($100M) + gamma_group), the
+//              multiple anchored at $100M TVL, so the board can show the
+//              size effect separately: effective = reference x
+//              (tvl / $100M)^(beta - 1); with beta = 0.447 the multiple
+//              falls to 0.28x per 10x of TVL
+//   interval   = the 50% range from leave-one-out validation: the 25th
+//              and 75th percentiles of actual/predicted market cap over
+//              the live protocols, widened when the age was imputed. One
+//              number pretends a precision the live sample does not
+//              support, so every row carries its range.
 //   launchOdds = the chance of a launch in the next 12 months from age
 //              alone, linearly interpolated between the MODEL points:
-//              0.25 at birth, 0.55 at 90 days, 0.65 at a year, 0.45 at
+//              0.20 at birth, 0.45 at 90 days, 0.65 at a year, 0.45 at
 //              two years, 0.25 at three years, 0.35 when age is unknown
 //   expected   = implied x launchOdds, the ranking's second dimension:
 //              the board still ranks by implied value, the dashboard can
 //              also sort by expected value
 //
-// Why these shapes: a 4448% seven-day spike in the snapshot shows growth
-// must be capped hard, or one spike outranks the whole board; a protocol
-// that has run for years with no token has survived longer, so it earns a
-// higher maturity weight than a three-week-old one — but survival is not
+// Validation is repeated stratified 5-fold cross-validation (50 fixed
+// seeds) for model selection, with leave-one-out cross-validation as
+// the deterministic check the interval is built from. Primary metrics
+// are the median multiplicative factor error and log-MAE; MdAPE is
+// kept only as a legacy number because it is asymmetric in ratio
+// space (a 10x underprediction scores 0.90, a 10x overprediction
+// scores 9.00). Spearman is reported as the mean per-fold value, never
+// pooled across folds. The two-parameter baseline (no groups) and the
+// radar-5 model are scored on the same repeated splits for comparison.
+//
+// Why these shapes: market cap grows sub-linearly with TVL (beta =
+// 0.447, so the multiple falls as TVL rises) — a flat multiple misses
+// both ends of the TVL range by ~3.1x. A protocol that has run for
+// years with no token has survived longer, so it earns a higher
+// maturity weight than a three-week-old one — but survival is not
 // launch intent, so launch odds peak at one to two years and fall after
-// three; a protocol live on several chains has more surface to launch from
-// than a single-chain one; and capital-allocation protocols turn TVL into
-// a token claim more directly than a bridge or a staking wrapper, so their
-// category multiple is higher. Every constant is stated in the dashboard,
-// so a reader can check the arithmetic row by row.
+// three. Every constant is stated in the dashboard, so a reader can
+// check the arithmetic row by row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -87,82 +104,55 @@ export interface Snapshot {
  * so a reader can check the arithmetic row by row.
  */
 export interface ModelConstants {
-  growth_weight: number;
-  growth_floor: number;
-  growth_cap: number;
-  decline_threshold: number;
-  decline_penalty: number;
-  decline_span: number;
-  maturity_young_days: number;
-  maturity_mid_days: number;
-  maturity_days: number;
-  maturity_young: number;
-  maturity_mid: number;
-  maturity_full: number;
-  unknown_maturity: number;
   launch_odds_points: [number, number][];
   launch_odds_unknown: number;
-  chain_single: number;
-  chain_bonus_2: number;
-  chain_bonus_3: number;
-  chain_penalty_0: number;
-  calibration_blend: number;
-  calibration_shrinkage: number;
-  calibration_min: number;
-  calibration_max: number;
   interval_widen_low: number;
   interval_widen_high: number;
   mainnet_min_capital: number;
-  // The multiple for a category that matches no group.
-  default_multiple: number;
+  // L2 penalty on the group intercepts in the log fit (lambda = 4).
+  log_lambda: number;
+  // Guardrail on a fitted group intercept; the shipped fit never binds it.
+  log_gamma_cap: number;
+  // A raw group with fewer than this many live protocols in the training
+  // fold pools into "other" (see pooledGroup).
+  min_group_support: number;
+  // The TVL the reference multiple is anchored at.
+  log_anchor_tvl: number;
+  // How many seeds the repeated stratified cross-validation runs.
+  cv_seeds: number;
+  // IRLS iterations for the L1 fit.
+  log_irls_iterations: number;
 }
 
 /**
- * Category group -> base multiple on TVL: the judgment prior. The model
- * blends it 70/30 with the live-sample calibration (see calibrate) and
- * scores with the blended table, never with this table alone.
+ * Category group names: the vocabulary categoryGroup matches against.
+ * These are group names only — the fitted intercept per group comes
+ * from the live sample, never from a hand-written table of multiples.
  */
-export const CATEGORY_MULTIPLES: Record<string, number> = {
-  'risk curator': 0.38,
-  'onchain capital allocator': 0.38,
-  rwa: 0.36,
-  lending: 0.32,
-  cdp: 0.32,
-  collateral: 0.32,
-  yield: 0.3,
-  'leveraged farming': 0.28,
-  dex: 0.22,
-  perpetual: 0.22,
-  derivative: 0.22,
-  'liquid staking': 0.2,
-  staking: 0.2,
-  restaking: 0.2,
-  bridge: 0.16,
-  'canonical bridge': 0.16,
-  insurance: 0.26,
-  prediction: 0.24,
-  stablecoin: 0.28,
-};
+export const CATEGORY_GROUPS: string[] = [
+  'risk curator',
+  'onchain capital allocator',
+  'rwa',
+  'lending',
+  'cdp',
+  'collateral',
+  'yield',
+  'leveraged farming',
+  'dex',
+  'perpetual',
+  'derivative',
+  'liquid staking',
+  'staking',
+  'restaking',
+  'bridge',
+  'canonical bridge',
+  'insurance',
+  'prediction',
+  'stablecoin',
+];
 
 
 export const MODEL: ModelConstants = {
-  growth_weight: 0.5,
-  growth_floor: -60,
-  // Growth is capped at +30%: the highest growth multiplier is 1.15, and
-  // a triple-digit spike gets that same 1.15, never less. The old +60%
-  // cap with a 1.15 spike discount was a cliff: +100% scored 1.30 while
-  // +101% scored 1.15, so growing more meant valuing less.
-  growth_cap: 30,
-  decline_threshold: -30,
-  decline_penalty: 0.9,
-  decline_span: 30,
-  maturity_young_days: 90,
-  maturity_mid_days: 365,
-  maturity_days: 1095,
-  maturity_young: 0.65,
-  maturity_mid: 0.9,
-  maturity_full: 1.0,
-  unknown_maturity: 0.75,
   // Launch odds, linearly interpolated between these [age_days, odds]
   // points, so a single day never halves the expected value.
   launch_odds_points: [
@@ -173,28 +163,26 @@ export const MODEL: ModelConstants = {
     [1095, 0.25],
   ],
   launch_odds_unknown: 0.35,
-  chain_single: 1.0,
-  chain_bonus_2: 1.04,
-  chain_bonus_3: 1.08,
-  chain_penalty_0: 0.95,
-  // How much of the calibrated multiple replaces the judgment prior.
-  calibration_blend: 0.3,
-  // Shrinkage strength: a group's median is pulled toward the global median with weight 5/(n+5).
-  calibration_shrinkage: 5,
-  // Calibrated multiples are clamped to this band, so one outlier group cannot own the board.
-  calibration_min: 0.1,
-  calibration_max: 0.45,
   // How much wider the 50% interval gets when the age was imputed.
   interval_widen_low: 0.87,
   interval_widen_high: 1.33,
   // A mainnet-only farm needs at least this much capital, or gas eats it.
   mainnet_min_capital: 200,
-  // The multiple for a category that matches no group.
-  default_multiple: 0.25,
+  // The log fit's constants (see the header): L2 penalty 4 on the group
+  // intercepts, gamma guardrail +/-1.2, groups below 5 live protocols
+  // pool into "other", reference multiple anchored at $100M TVL.
+  log_lambda: 4,
+  log_gamma_cap: 1.2,
+  min_group_support: 5,
+  log_anchor_tvl: 100_000_000,
+  // Repeated stratified 5-fold cross-validation runs 50 fixed seeds.
+  cv_seeds: 50,
+  // IRLS iterations for the L1 (least absolute deviations) fit.
+  log_irls_iterations: 25,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by implied value. */
 export const EARLY_ROWS = 260;
@@ -241,12 +229,10 @@ export interface BoardRow {
   launch_odds_12m: number;
   expected_value_usd: number;
   model: {
-    base_multiple: number;
-    growth_pct: number;
-    growth_multiplier: number;
-    maturity_multiplier: number;
-    chain_multiplier: number;
-    decline_multiplier: number;
+    effective_multiple: number;
+    reference_multiple_100m: number;
+    size_adjustment: number;
+    group: string;
     age_days: number | null;
     age_imputed: boolean;
   };
@@ -273,11 +259,10 @@ export interface RadarRow {
   implied_high_usd: number;
   launch_odds_12m: number;
   expected_value_usd: number;
-  base_multiple: number;
-  growth_multiplier: number;
-  maturity_multiplier: number;
-  chain_multiplier: number;
-  decline_multiplier: number;
+  effective_multiple: number;
+  reference_multiple_100m: number;
+  size_adjustment: number;
+  group: string;
   farm_cost: FarmCost;
 }
 
@@ -308,17 +293,42 @@ export interface Funnel {
   live_calibration_sample: number;
 }
 
-/** The live-sample calibration behind the category multiples. */
+/** The log-space calibration behind the implied values. */
 export interface Calibration {
   method: string;
   n_live: number;
-  global_median_mcap_tvl: number;
-  multiples: Record<string, number>;
+  // The fitted power law: ln(mcap) = alpha + beta x ln(tvl) + gamma_group.
+  alpha: number;
+  beta: number;
+  // One fitted intercept per pooled group, with its live-protocol count.
+  groups: { group: string; gamma: number; n: number }[];
+  // Raw group -> live-protocol count, so the dashboard can apply the
+  // same pooling rule the fit used.
+  group_counts: Record<string, number>;
   interval_50: [number, number];
+  // Leave-one-out validation (deterministic; the interval is built from it).
+  loocv_mdape: number;
+  loocv_spearman: number;
+  loocv_factor_err: number;
+  loocv_log_mae: number;
+  loocv_q50: number;
+  // Repeated stratified 5-fold validation, 50 fixed seeds (means).
+  cv_mdape: number;
+  cv_spearman: number;
+  cv_spearman_sd: number;
+  cv_factor_err: number;
+  cv_log_mae: number;
+  cv_q50: number;
+  // The two-parameter baseline (no groups) on the same repeated splits.
+  d0_mdape: number;
+  d0_spearman: number;
+  d0_factor_err: number;
+  d0_log_mae: number;
+  d0_q50: number;
+  // Legacy aliases the dashboard's lede facts read: the deterministic
+  // LOOCV median error and the repeated-CV mean per-fold Spearman.
   mdape: number;
   spearman: number;
-  old_mdape: number;
-  old_spearman: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -376,20 +386,6 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** Maturity weight from age, from MODEL only: 0.65 young, rising to 0.90 by a year, 1.00 after three years. Unknown age is discounted, not rewarded. */
-export function maturityMultiplier(age: number | null, model: ModelConstants): number {
-  if (age === null) return model.unknown_maturity;
-  const a = age;
-  if (a < model.maturity_young_days) return model.maturity_young;
-  if (a < model.maturity_mid_days) {
-    return model.maturity_young + (model.maturity_mid - model.maturity_young) * ((a - model.maturity_young_days) / (model.maturity_mid_days - model.maturity_young_days));
-  }
-  if (a < model.maturity_days) {
-    return model.maturity_mid + (model.maturity_full - model.maturity_mid) * ((a - model.maturity_mid_days) / (model.maturity_days - model.maturity_mid_days));
-  }
-  return model.maturity_full;
-}
-
 /** The chance of a token launch in the next 12 months, from age alone, linearly interpolated between MODEL's points. Survival is not intent: odds rise from 0.20 at birth to 0.65 at one year, then fall to 0.25 by three years. */
 export function launchOdds(age: number | null, model: ModelConstants = MODEL): number {
   if (age === null) return model.launch_odds_unknown;
@@ -412,21 +408,6 @@ export function impliedInterval(implied: number, ageImputed: boolean, interval: 
   return [Math.max(1, Math.round(implied * lo)), Math.max(1, Math.round(implied * hi))];
 }
 
-/** The decline multiplier: a linear ramp, 1.00 at -30% growing to the penalty at -60%, never a cliff. */
-export function declineMultiplier(growthPct: number, model: ModelConstants): number {
-  if (growthPct >= model.decline_threshold) return 1.0;
-  const depth = Math.min(1, (-growthPct + model.decline_threshold) / model.decline_span);
-  return 1 - (1 - model.decline_penalty) * depth;
-}
-
-/** Chain-diversity multiplier from how many chains a protocol runs on. */
-export function chainMultiplier(chains: string[], model: ModelConstants): number {
-  if (chains.length >= 3) return model.chain_bonus_3;
-  if (chains.length === 2) return model.chain_bonus_2;
-  if (chains.length === 1) return model.chain_single;
-  return model.chain_penalty_0;
-}
-
 /** Escape a string for use inside a regular expression. */
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -438,7 +419,7 @@ export function categoryGroup(category: string | null): string | null {
   if (!c) return null;
   let best: string | null = null;
   let bestLen = -1;
-  for (const key of Object.keys(CATEGORY_MULTIPLES)) {
+  for (const key of CATEGORY_GROUPS) {
     const plural = key === 'dex' ? '(?:es|s)?' : 's?';
     const re = new RegExp(`\\b${escapeRegExp(key)}${plural}\\b`);
     if (re.test(c) && key.length > bestLen) {
@@ -449,23 +430,143 @@ export function categoryGroup(category: string | null): string | null {
   return best;
 }
 
-/** The category multiple for a protocol from a multiples table: longest matching group wins, else the default. */
-export function categoryMultipleFrom(category: string | null, table: Record<string, number>, model: ModelConstants = MODEL): number {
-  const group = categoryGroup(category);
-  return group === null ? model.default_multiple : table[group] ?? model.default_multiple;
+/** A fitted log model: the power law plus one intercept per pooled group. */
+export interface LogFit {
+  alpha: number;
+  beta: number;
+  gammas: Record<string, number>;
+  groups: { group: string; gamma: number; n: number }[];
+  group_counts: Record<string, number>;
+  n_live: number;
 }
 
-/** The category multiple for a protocol: longest matching group wins, else the default. */
-export function categoryMultiple(category: string | null): number {
-  return categoryMultipleFrom(category, CATEGORY_MULTIPLES);
+/**
+ * The pooled group a raw category group lands in, given the training
+ * fold's live-protocol counts. Staking, liquid staking and restaking
+ * merge into one staking family, CDP merges into lending, groups with
+ * fewer than min_group_support live protocols pool into "other", and
+ * protocols matching no group get their own "ungrouped" bucket — never
+ * a flat default. The rule runs on the training fold's counts only, so
+ * a test protocol's group never leaks into its own assignment.
+ */
+export function pooledGroup(raw: string | null, counts: Record<string, number>, model: ModelConstants = MODEL): string {
+  if (raw === null) return '__ungrouped__';
+  if (raw === 'staking' || raw === 'liquid staking' || raw === 'restaking') return 'staking-family';
+  if (raw === 'cdp') return 'lending';
+  if ((counts[raw] ?? 0) < model.min_group_support) return '__other__';
+  return raw;
 }
 
-/** The multipliers and the implied value one protocol gets under `model`, with a multiples table and the validation's 50% interval factors. */
+/** Raw group counts over a set of live-token protocols. */
+function groupCounts(sample: SnapshotProtocol[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const p of sample) {
+    const g = categoryGroup(p.category) ?? '__none__';
+    counts[g] = (counts[g] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/** Solve a small dense linear system by Gaussian elimination with partial pivoting. */
+function solveLinear(matrix: number[][], rhs: number[]): number[] {
+  const n = rhs.length;
+  const a = matrix.map((row, i) => [...row, rhs[i]!]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(a[r]![col]) > Math.abs(a[pivot]![col])) pivot = r;
+    if (Math.abs(a[pivot]![col]) < 1e-12) throw new Error('solveLinear: singular system');
+    if (pivot !== col) {
+      const tmp = a[col]!;
+      a[col] = a[pivot]!;
+      a[pivot] = tmp;
+    }
+    for (let r = col + 1; r < n; r++) {
+      const factor = a[r]![col] / a[col]![col];
+      for (let c = col; c <= n; c++) a[r]![c] -= factor * a[col]![c];
+    }
+  }
+  const x = new Array<number>(n).fill(0);
+  for (let row = n - 1; row >= 0; row--) {
+    let sum = a[row]![n]!;
+    for (let c = row + 1; c < n; c++) sum -= a[row]![c] * x[c]!;
+    x[row] = sum / a[row]![row]!;
+  }
+  return x;
+}
+
+/**
+ * Fit ln(mcap) = alpha + beta x ln(tvl) + gamma_group on a live sample
+ * by L1 (least absolute deviations, by iteratively reweighted least
+ * squares), with an L2 penalty of log_lambda on the group intercepts
+ * only — the intercept and the slope are unpenalised, so the intercept
+ * absorbs the protocol-weighted mean and the fit stays centred. Group
+ * intercepts are capped at +/-log_gamma_cap as a guardrail.
+ */
+export function fitLogModel(sample: SnapshotProtocol[], model: ModelConstants = MODEL): LogFit {
+  if (sample.length === 0) throw new Error('fitLogModel: no live-token protocols to fit on');
+  const counts = groupCounts(sample);
+  const pooled = (p: SnapshotProtocol): string => pooledGroup(categoryGroup(p.category), counts, model);
+  const groups = [...new Set(sample.map(pooled))].sort();
+  const index = new Map(groups.map((g, i) => [g, i]));
+  const pDim = 2 + groups.length;
+  const rows = sample.map((p) => {
+    const row = new Array<number>(pDim).fill(0);
+    row[0] = 1;
+    row[1] = Math.log(p.tvl_usd);
+    row[2 + index.get(pooled(p))!] = 1;
+    return row;
+  });
+  const y = sample.map((p) => Math.log(p.mcap_usd!));
+  const normalEquations = (weights: number[]): { ata: number[][]; atb: number[] } => {
+    const ata: number[][] = Array.from({ length: pDim }, () => new Array<number>(pDim).fill(0));
+    const atb = new Array<number>(pDim).fill(0);
+    for (let i = 0; i < sample.length; i++) {
+      const w = weights[i]!;
+      for (let r = 0; r < pDim; r++) {
+        atb[r] += w * rows[i]![r]! * y[i]!;
+        for (let c = 0; c < pDim; c++) ata[r]![c] += w * rows[i]![r]! * rows[i]![c]!;
+      }
+    }
+    for (let j = 2; j < pDim; j++) ata[j]![j] += model.log_lambda;
+    return { ata, atb };
+  };
+  const ones = new Array<number>(sample.length).fill(1);
+  const initial = normalEquations(ones);
+  let theta = solveLinear(initial.ata, initial.atb);
+  for (let iter = 0; iter < model.log_irls_iterations; iter++) {
+    const residuals = sample.map((p, i) => {
+      let pred = 0;
+      for (let j = 0; j < pDim; j++) pred += rows[i]![j]! * theta[j]!;
+      return y[i]! - pred;
+    });
+    const med = median(residuals);
+    const mad = median(residuals.map((r) => Math.abs(r - med)));
+    const scale = Math.max(1.4826 * mad, 0.1);
+    const weights = residuals.map((r) => 1 / Math.max(Math.abs(r), 0.1 * scale));
+    const { ata, atb } = normalEquations(weights);
+    theta = solveLinear(ata, atb);
+  }
+  const gammas: Record<string, number> = {};
+  for (const g of groups) {
+    const v = theta[2 + index.get(g)!]!;
+    gammas[g] = Math.min(model.log_gamma_cap, Math.max(-model.log_gamma_cap, v));
+  }
+  return {
+    alpha: theta[0]!,
+    beta: theta[1]!,
+    gammas,
+    groups: groups.map((g) => ({ group: g, gamma: gammas[g]!, n: sample.filter((p) => pooled(p) === g).length })),
+    group_counts: counts,
+    n_live: sample.length,
+  };
+}
+
+/** The log-model implied value one protocol gets under `model`, with a fitted log model and the validation's 50% interval factors. */
 export function impliedValueWith(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
-  table: Record<string, number>,
+  fit: LogFit,
   interval?: [number, number],
 ): {
   implied: number;
@@ -473,12 +574,10 @@ export function impliedValueWith(
   high: number;
   odds: number;
   expected: number;
-  baseMultiple: number;
-  growthPct: number;
-  growthMult: number;
-  maturityMult: number;
-  chainMult: number;
-  declineMult: number;
+  effectiveMultiple: number;
+  referenceMultiple: number;
+  sizeAdjustment: number;
+  group: string;
   age: number | null;
   ageImputed: boolean;
 } {
@@ -486,25 +585,19 @@ export function impliedValueWith(
   if (!Number.isFinite(tvl) || tvl <= 0) throw new Error(`impliedValueWith: ${protocol.slug} has no positive TVL`);
   const age = ageDays(asOf, protocol.listed_at);
   const ageImputed = age === null;
-  const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const declineMult = declineMultiplier(growthPct, model);
-  const maturityMult = maturityMultiplier(age, model);
-  const chainMult = chainMultiplier(protocol.chains, model);
-  const baseMultiple = categoryMultipleFrom(protocol.category, table);
-  if (!Number.isFinite(baseMultiple) || baseMultiple <= 0) throw new Error(`impliedValueWith: ${protocol.slug} has no positive base multiple`);
-  const base = tvl * baseMultiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult * declineMult));
+  const group = pooledGroup(categoryGroup(protocol.category), fit.group_counts, model);
+  const gamma = fit.gammas[group] ?? 0;
+  const logImplied = fit.alpha + fit.beta * Math.log(tvl) + gamma;
+  const implied = Math.max(1, Math.round(Math.exp(logImplied)));
+  // The multiple at the protocol's own TVL, and its $100M-anchored split:
+  // effective = reference x (tvl / anchor)^(beta - 1).
+  const referenceMultiple = Math.exp(fit.alpha + (fit.beta - 1) * Math.log(model.log_anchor_tvl) + gamma);
+  const sizeAdjustment = (tvl / model.log_anchor_tvl) ** (fit.beta - 1);
+  const effectiveMultiple = implied / tvl;
   const [low, high] = interval === undefined ? [implied, implied] : impliedInterval(implied, ageImputed, interval, model);
   const odds = round4(launchOdds(age, model));
   const expected = Math.max(1, Math.round(implied * odds));
-  return { implied, low, high, odds, expected, baseMultiple, growthPct, growthMult, maturityMult, chainMult, declineMult, age, ageImputed };
-}
-
-/** The multipliers and the implied value one protocol gets under `model`, with the judgment prior. */
-export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): ReturnType<typeof impliedValueWith> {
-  return impliedValueWith(protocol, asOf, model, CATEGORY_MULTIPLES);
+  return { implied, low, high, odds, expected, effectiveMultiple, referenceMultiple, sizeAdjustment, group, age, ageImputed };
 }
 
 /** The median of a list of numbers. */
@@ -558,34 +651,180 @@ export function calibrationSample(snapshot: Snapshot): SnapshotProtocol[] {
   );
 }
 
-/** Blend the judgment prior with one group's live-sample median, shrunk toward the global median and clamped. */
-function blendedMultiple(group: string, ratios: number[], globalMedian: number, model: ModelConstants): number {
-  const n = ratios.length;
-  const groupMedian = median(ratios);
-  const shrunk =
-    (n / (n + model.calibration_shrinkage)) * groupMedian + (model.calibration_shrinkage / (n + model.calibration_shrinkage)) * globalMedian;
-  const clamped = Math.min(model.calibration_max, Math.max(model.calibration_min, shrunk));
-  const prior = CATEGORY_MULTIPLES[group] ?? model.default_multiple;
-  return Math.round(((1 - model.calibration_blend) * prior + model.calibration_blend * clamped) * 1000) / 1000;
+/** A mulberry32 seeded PRNG: the repeated cross-validation is deterministic. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-/** The calibrated multiples table for a set of live-token protocols, with the prior kept for groups with no sample. */
-export function calibrateMultiples(sample: SnapshotProtocol[], model: ModelConstants = MODEL): Record<string, number> {
-  const globalMedian = median(sample.map((p) => p.mcap_usd! / p.tvl_usd));
-  const byGroup = new Map<string, number[]>();
+/**
+ * Stratified 5-fold split: within each raw group, protocols are shuffled
+ * by the seed and dealt round-robin, so every fold holds every group.
+ * Pooling runs on the training fold's counts only, inside fitLogModel.
+ */
+export function stratifiedFolds(sample: SnapshotProtocol[], seed: number): SnapshotProtocol[][] {
+  const rng = mulberry32(seed);
+  const folds: SnapshotProtocol[][] = [[], [], [], [], []];
+  const byGroup = new Map<string, SnapshotProtocol[]>();
   for (const p of sample) {
-    const group = categoryGroup(p.category);
-    if (group === null) continue;
-    const list = byGroup.get(group) ?? [];
-    list.push(p.mcap_usd! / p.tvl_usd);
-    byGroup.set(group, list);
+    const g = categoryGroup(p.category) ?? '__none__';
+    const list = byGroup.get(g) ?? [];
+    list.push(p);
+    byGroup.set(g, list);
   }
-  const table: Record<string, number> = {};
-  for (const group of Object.keys(CATEGORY_MULTIPLES)) {
-    const ratios = byGroup.get(group);
-    table[group] = ratios === undefined ? CATEGORY_MULTIPLES[group]! : blendedMultiple(group, ratios, globalMedian, model);
+  for (const g of [...byGroup.keys()].sort()) {
+    const items = [...byGroup.get(g)!];
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [items[i], items[j]] = [items[j]!, items[i]!];
+    }
+    items.forEach((p, i) => folds[i % 5]!.push(p));
   }
-  return table;
+  return folds;
+}
+
+/** Validation metrics over paired predictions and actuals. factor_err is the median multiplicative error, exp(median|ln(actual/predicted)|); q50 is the median actual/predicted ratio, so it shows systematic bias. */
+export interface ValidationMetrics {
+  mdape: number;
+  spearman: number;
+  factor_err: number;
+  log_mae: number;
+  q50: number;
+}
+
+export function validationMetrics(predicted: number[], actual: number[]): ValidationMetrics {
+  const errors = predicted.map((pr, i) => Math.abs(pr - actual[i]!) / actual[i]!);
+  const logErrors = predicted.map((pr, i) => Math.abs(Math.log(pr / actual[i]!)));
+  const ratios = actual.map((ac, i) => ac / predicted[i]!);
+  return {
+    mdape: Math.round(median(errors) * 1000) / 1000,
+    spearman: Math.round(spearman(predicted, actual) * 1000) / 1000,
+    factor_err: Math.round(Math.exp(median(logErrors)) * 1000) / 1000,
+    log_mae: Math.round((logErrors.reduce((a, b) => a + b, 0) / logErrors.length) * 1000) / 1000,
+    q50: Math.round(median(ratios) * 1000) / 1000,
+  };
+}
+
+/** The two-parameter baseline: ln(mcap) = alpha + beta x ln(tvl), no groups, fitted by closed-form OLS. */
+export function fitD0(sample: SnapshotProtocol[]): { alpha: number; beta: number } {
+  const xs = sample.map((p) => Math.log(p.tvl_usd));
+  const ys = sample.map((p) => Math.log(p.mcap_usd!));
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < xs.length; i++) {
+    sxy += (xs[i]! - mx) * (ys[i]! - my);
+    sxx += (xs[i]! - mx) ** 2;
+  }
+  const beta = sxx === 0 ? 0 : sxy / sxx;
+  return { alpha: my - beta * mx, beta };
+}
+
+/** Predict one live protocol's market cap with a fitted log model. */
+function predictLogMcap(p: SnapshotProtocol, fit: LogFit, model: ModelConstants): number {
+  const group = pooledGroup(categoryGroup(p.category), fit.group_counts, model);
+  return Math.max(1, Math.round(Math.exp(fit.alpha + fit.beta * Math.log(p.tvl_usd) + (fit.gammas[group] ?? 0))));
+}
+
+/** Leave-one-out predictions for a fit factory: each protocol is predicted by a model fitted on all the others. */
+export function loocvPredictions(
+  sample: SnapshotProtocol[],
+  fitFor: (train: SnapshotProtocol[]) => { predict: (p: SnapshotProtocol) => number },
+): { predicted: number[]; actual: number[]; ratios: number[] } {
+  const predicted: number[] = [];
+  const actual: number[] = [];
+  const ratios: number[] = [];
+  for (let i = 0; i < sample.length; i++) {
+    const train = sample.filter((_, j) => j !== i);
+    const fit = fitFor(train);
+    const pr = fit.predict(sample[i]!);
+    predicted.push(pr);
+    actual.push(sample[i]!.mcap_usd!);
+    ratios.push(sample[i]!.mcap_usd! / pr);
+  }
+  return { predicted, actual, ratios };
+}
+
+/**
+ * The full validation of the log model: repeated stratified 5-fold
+ * cross-validation over cv_seeds fixed seeds (metrics pooled over folds
+ * within a seed, then averaged over seeds; Spearman is the mean per-fold
+ * Spearman, not the pooled out-of-fold value), leave-one-out as the
+ * deterministic check, and the D0 baseline on the same repeated splits.
+ */
+export function validateLogModel(
+  sample: SnapshotProtocol[],
+  model: ModelConstants,
+): {
+  repeated: ValidationMetrics & { spearman_sd: number };
+  loocv: ValidationMetrics;
+  loocv_ratios: number[];
+  d0: ValidationMetrics;
+} {
+  const seedMetrics: ValidationMetrics[] = [];
+  const seedSpearman: number[] = [];
+  const seedD0: ValidationMetrics[] = [];
+  for (let seed = 0; seed < model.cv_seeds; seed++) {
+    const folds = stratifiedFolds(sample, seed);
+    const predicted: number[] = [];
+    const actual: number[] = [];
+    const foldSpearman: number[] = [];
+    const predictedD0: number[] = [];
+    const actualD0: number[] = [];
+    for (let f = 0; f < 5; f++) {
+      const test = folds[f]!;
+      const train = folds.flatMap((fo, j) => (j === f ? [] : fo));
+      const fit = fitLogModel(train, model);
+      const pr: number[] = [];
+      const ac: number[] = [];
+      for (const p of test) {
+        pr.push(predictLogMcap(p, fit, model));
+        ac.push(p.mcap_usd!);
+      }
+      foldSpearman.push(spearman(pr, ac));
+      predicted.push(...pr);
+      actual.push(...ac);
+      const d0 = fitD0(train);
+      for (const p of test) {
+        predictedD0.push(Math.max(1, Math.round(Math.exp(d0.alpha + d0.beta * Math.log(p.tvl_usd)))));
+        actualD0.push(p.mcap_usd!);
+      }
+    }
+    seedSpearman.push(foldSpearman.reduce((a, b) => a + b, 0) / foldSpearman.length);
+    const m = validationMetrics(predicted, actual);
+    m.spearman = Math.round((foldSpearman.reduce((a, b) => a + b, 0) / foldSpearman.length) * 1000) / 1000;
+    seedMetrics.push(m);
+    seedD0.push(validationMetrics(predictedD0, actualD0));
+  }
+  const mean = (key: keyof ValidationMetrics): number =>
+    Math.round((seedMetrics.reduce((a, m) => a + m[key], 0) / seedMetrics.length) * 1000) / 1000;
+  const meanD0 = (key: keyof ValidationMetrics): number =>
+    Math.round((seedD0.reduce((a, m) => a + m[key], 0) / seedD0.length) * 1000) / 1000;
+  const spearmanMean = seedSpearman.reduce((a, b) => a + b, 0) / seedSpearman.length;
+  const spearmanSd = Math.sqrt(seedSpearman.reduce((a, s) => a + (s - spearmanMean) ** 2, 0) / seedSpearman.length);
+  const loocv = loocvPredictions(sample, (train) => {
+    const fit = fitLogModel(train, model);
+    return { predict: (p: SnapshotProtocol) => predictLogMcap(p, fit, model) };
+  });
+  return {
+    repeated: {
+      mdape: mean('mdape'),
+      spearman: Math.round(spearmanMean * 1000) / 1000,
+      spearman_sd: Math.round(spearmanSd * 1000) / 1000,
+      factor_err: mean('factor_err'),
+      log_mae: mean('log_mae'),
+      q50: mean('q50'),
+    },
+    loocv: validationMetrics(loocv.predicted, loocv.actual),
+    loocv_ratios: loocv.ratios,
+    d0: { mdape: meanD0('mdape'), spearman: meanD0('spearman'), factor_err: meanD0('factor_err'), log_mae: meanD0('log_mae'), q50: meanD0('q50') },
+  };
 }
 
 /** A quantile of a list, linearly interpolated. */
@@ -597,66 +836,39 @@ function quantile(values: number[], q: number): number {
   return sorted[lo]! * (1 - (pos - lo)) + sorted[hi]! * (pos - lo);
 }
 
-/** Predict one live protocol's market cap with a multiples table, the same shape as the board's implied value. */
-function predictMcap(p: SnapshotProtocol, asOf: string, model: ModelConstants, table: Record<string, number>): number {
-  return impliedValueWith(p, asOf, model, table).implied;
-}
-
-/**
- * 5-fold out-of-sample validation on the live sample: folds are every fifth
- * protocol in slug order, so the split is deterministic. Each fold's
- * multiples are fitted on the other four folds only. Returns the median
- * absolute percentage error, the Spearman rank correlation of predicted
- * against actual market cap, and the actual/predicted ratios the interval
- * is built from.
- */
-export function validateMultiples(
-  sample: SnapshotProtocol[],
-  asOf: string,
-  model: ModelConstants,
-  tableFor: (train: SnapshotProtocol[]) => Record<string, number>,
-): { mdape: number; spearman: number; ratios: number[] } {
-  const ordered = [...sample].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-  const errors: number[] = [];
-  const predicted: number[] = [];
-  const actual: number[] = [];
-  const ratios: number[] = [];
-  for (let fold = 0; fold < 5; fold++) {
-    const test = ordered.filter((_, i) => i % 5 === fold);
-    const train = ordered.filter((_, i) => i % 5 !== fold);
-    const table = tableFor(train);
-    for (const p of test) {
-      const pr = predictMcap(p, asOf, model, table);
-      errors.push(Math.abs(pr - p.mcap_usd!) / p.mcap_usd!);
-      predicted.push(pr);
-      actual.push(p.mcap_usd!);
-      ratios.push(p.mcap_usd! / pr);
-    }
-  }
-  return { mdape: Math.round(median(errors) * 1000) / 1000, spearman: Math.round(spearman(predicted, actual) * 1000) / 1000, ratios };
-}
-
-/** The full calibration: multiples fitted on the whole live sample, plus 5-fold validation for them and for the prior. */
-export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Calibration {
+/** The full calibration: the log model fitted on the whole live sample, plus repeated stratified 5-fold validation, leave-one-out as the deterministic check, and the D0 baseline. The 50% interval is the interquartile range of the leave-one-out actual/predicted ratios. */
+export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL, fit?: LogFit): Calibration {
   const sample = calibrationSample(snapshot);
   if (sample.length === 0) throw new Error('calibrate: no live-token protocols to calibrate on');
-  const globalMedian = Math.round(median(sample.map((p) => p.mcap_usd! / p.tvl_usd)) * 1000) / 1000;
-  const multiples = calibrateMultiples(sample, model);
-  const cv = validateMultiples(sample, snapshot.as_of, model, (train) => calibrateMultiples(train, model));
-  const oldCv = validateMultiples(sample, snapshot.as_of, model, () => CATEGORY_MULTIPLES);
-  // The 50% interval is the interquartile range of the out-of-sample
-  // actual/predicted ratios: half the live sample lands inside it.
-  const interval: [number, number] = [Math.round(quantile(cv.ratios, 0.25) * 1000) / 1000, Math.round(quantile(cv.ratios, 0.75) * 1000) / 1000];
+  const fitted = fit ?? fitLogModel(sample, model);
+  const validation = validateLogModel(sample, model);
+  const interval: [number, number] = [Math.round(quantile(validation.loocv_ratios, 0.25) * 1000) / 1000, Math.round(quantile(validation.loocv_ratios, 0.75) * 1000) / 1000];
   return {
-    method: `Per-group median market-cap/TVL over ${sample.length} live-token protocols, shrunk toward the global median ${globalMedian} with weight 5/(n+5), clamped to [${model.calibration_min}, ${model.calibration_max}], blended ${Math.round((1 - model.calibration_blend) * 100)}% judgment prior / ${Math.round(model.calibration_blend * 100)}% calibrated; groups with no live sample keep the prior. 5-fold out-of-sample validation, folds by slug order. The 50% interval is the interquartile range of the out-of-sample actual/predicted ratios.`,
+    method: `Log-space L1 fit ln(mcap) = ${Math.round(fitted.alpha * 1000) / 1000} + ${Math.round(fitted.beta * 1000) / 1000} x ln(tvl) + gamma_group on ${sample.length} live-token protocols (L2 penalty ${model.log_lambda} on the group intercepts, capped at +/-${model.log_gamma_cap}); domain pooling (staking family, CDP into lending, groups below ${model.min_group_support} live protocols into "other", no-group protocols in their own "ungrouped" bucket). Validation: repeated stratified 5-fold cross-validation over ${model.cv_seeds} fixed seeds, plus leave-one-out cross-validation as the deterministic check. The 50% interval is the interquartile range of the leave-one-out actual/predicted ratios.`,
     n_live: sample.length,
-    global_median_mcap_tvl: globalMedian,
-    multiples,
+    alpha: fitted.alpha,
+    beta: fitted.beta,
+    groups: fitted.groups,
+    group_counts: fitted.group_counts,
     interval_50: interval,
-    mdape: cv.mdape,
-    spearman: cv.spearman,
-    old_mdape: oldCv.mdape,
-    old_spearman: oldCv.spearman,
+    loocv_mdape: validation.loocv.mdape,
+    loocv_spearman: validation.loocv.spearman,
+    loocv_factor_err: validation.loocv.factor_err,
+    loocv_log_mae: validation.loocv.log_mae,
+    loocv_q50: validation.loocv.q50,
+    cv_mdape: validation.repeated.mdape,
+    cv_spearman: validation.repeated.spearman,
+    cv_spearman_sd: validation.repeated.spearman_sd,
+    cv_factor_err: validation.repeated.factor_err,
+    cv_log_mae: validation.repeated.log_mae,
+    cv_q50: validation.repeated.q50,
+    d0_mdape: validation.d0.mdape,
+    d0_spearman: validation.d0.spearman,
+    d0_factor_err: validation.d0.factor_err,
+    d0_log_mae: validation.d0.log_mae,
+    d0_q50: validation.d0.q50,
+    mdape: validation.loocv.mdape,
+    spearman: validation.repeated.spearman,
   };
 }
 
@@ -752,13 +964,24 @@ export function buildFunnel(snapshot: Snapshot, board: BoardRow[]): Funnel {
 export function buildBoard(
   snapshot: Snapshot,
   model: ModelConstants = MODEL,
-  table?: Record<string, number>,
+  fit?: LogFit,
   interval?: [number, number],
 ): BoardRow[] {
-  const multiples = table ?? calibrateMultiples(calibrationSample(snapshot));
+  const sample = calibrationSample(snapshot);
+  const fitted = fit ?? (sample.length > 0 ? fitLogModel(sample, model) : null);
   // No live sample, no calibrated interval: the range collapses to the point estimate.
   const range: [number, number] =
-    interval ?? (calibrationSample(snapshot).length > 0 ? calibrate(snapshot, model).interval_50 : [1, 1]);
+    interval ??
+    (sample.length > 0
+      ? (() => {
+          const loocv = loocvPredictions(sample, (train) => {
+            const f = fitLogModel(train, model);
+            return { predict: (p: SnapshotProtocol) => predictLogMcap(p, f, model) };
+          });
+          return [Math.round(quantile(loocv.ratios, 0.25) * 1000) / 1000, Math.round(quantile(loocv.ratios, 0.75) * 1000) / 1000] as [number, number];
+        })()
+      : [1, 1]);
+  if (fitted === null) throw new Error('buildBoard: no live-token protocols to fit on');
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is checked exactly like the early rows: a watchlist slug
@@ -772,14 +995,14 @@ export function buildBoard(
   // with a strong multiple outranks a bigger one with a weak multiple.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .map((p) => ({ p, implied: impliedValueWith(p, snapshot.as_of, model, multiples, range).implied }))
+    .map((p) => ({ p, implied: impliedValueWith(p, snapshot.as_of, model, fitted, range).implied }))
     .sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0))
     .slice(0, EARLY_ROWS)
     .map((e) => e.p);
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValueWith(p, snapshot.as_of, model, multiples, range);
+    const v = impliedValueWith(p, snapshot.as_of, model, fitted, range);
     return { p, ...v };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -807,12 +1030,10 @@ export function buildBoard(
     launch_odds_12m: s.odds,
     expected_value_usd: s.expected,
     model: {
-      base_multiple: s.baseMultiple,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
-      chain_multiplier: round4(s.chainMult),
-      decline_multiplier: round4(s.declineMult),
+      effective_multiple: Math.round(s.effectiveMultiple * 1000) / 1000,
+      reference_multiple_100m: Math.round(s.referenceMultiple * 1000) / 1000,
+      size_adjustment: Math.round(s.sizeAdjustment * 1000) / 1000,
+      group: s.group,
       age_days: s.age,
       age_imputed: s.ageImputed,
     },
@@ -1068,19 +1289,20 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_high_usd: row.implied_high_usd,
     launch_odds_12m: row.launch_odds_12m,
     expected_value_usd: row.expected_value_usd,
-    base_multiple: row.model.base_multiple,
-    growth_multiplier: row.model.growth_multiplier,
-    maturity_multiplier: row.model.maturity_multiplier,
-    chain_multiplier: row.model.chain_multiplier,
-    decline_multiplier: row.model.decline_multiplier,
+    effective_multiple: row.model.effective_multiple,
+    reference_multiple_100m: row.model.reference_multiple_100m,
+    size_adjustment: row.model.size_adjustment,
+    group: row.model.group,
     farm_cost: row.farm_cost,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const calibration = calibrate(snapshot, model);
-  const board = buildBoard(snapshot, model, calibration.multiples, calibration.interval_50);
+  const sample = calibrationSample(snapshot);
+  const fit = fitLogModel(sample, model);
+  const calibration = calibrate(snapshot, model, fit);
+  const board = buildBoard(snapshot, model, fit, calibration.interval_50);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {
